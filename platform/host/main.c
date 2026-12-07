@@ -1,20 +1,22 @@
 /* dotr-headless: native host for the wasm32 build of the decomp (translated to C by wasm2c).
  *
- * It instantiates the module, makes its linear memory the PS2 address space (the ELF's load
- * segment copied to 0x100000, the uncached RAM mirrors at 0x20000000/0x30000000 mapped onto the
- * same pages), makes every function with a known PS2 address callable at that address (indirect
+ * It instantiates the module over the PS2 address space (segmem.c: separate regions behind a
+ * 16 MB segment table, the ELF's load segment copied to 0x100000), makes every function with a known PS2 address callable at that address (indirect
  * calls through code addresses stored in the game's data), serves the disc from the ISO image,
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
 #include "iso.h"
+#include "segmem.h"
 #include "wasm-rt.h"
 
 #include <dirent.h>
 #include <setjmp.h>
+#ifdef __3DS__
+#include <3ds.h>
+#else
 #include <execinfo.h>
 #include <mach-o/dyld.h>
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +38,6 @@ struct w2c_env { int unused; };
 struct w2c_wasi__snapshot__preview1 { int unused; };
 
 static w2c_game game;
-static uint8_t *mem;
 
 static void die(const char *msg)
 {
@@ -44,28 +45,39 @@ static void die(const char *msg)
     exit(2);
 }
 
+static u64 host_ms(void)
+{
+#ifdef __3DS__
+    return osGetTime();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000u + (u64)ts.tv_nsec / 1000000u;
+#endif
+}
+
 /* ---- imports: env ---- */
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
 {
     (void)env;
     uint32_t s, n;
-    if (!iso_find((const char *)mem + path, &s, &n))
+    if (!iso_find((const char *)dotr_ptr(path, 1), &s, &n))
         return 0;
-    memcpy(mem + sector, &s, 4);
-    memcpy(mem + size, &n, 4);
+    memcpy(dotr_ptr(sector, 4), &s, 4);
+    memcpy(dotr_ptr(size, 4), &n, 4);
     return 1;
 }
 
 u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst, u32 length)
 {
     (void)env;
-    return (u32)iso_read(sector, offset, mem + dst, length);
+    return (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
 }
 
 void w2c_env_host_write(struct w2c_env *env, u32 fd, u32 text, u32 length)
 {
     (void)env;
-    fwrite(mem + text, 1, length, fd == 2 ? stderr : stdout);
+    fwrite(dotr_ptr(text, length), 1, length, fd == 2 ? stderr : stdout);
     fflush(fd == 2 ? stderr : stdout);
 }
 
@@ -77,12 +89,12 @@ u32 w2c_wasi__snapshot__preview1_fd_write(struct w2c_wasi__snapshot__preview1 *w
     u32 total = 0;
     for (u32 i = 0; i < count; i++) {
         u32 base, len;
-        memcpy(&base, mem + iovs + 8 * i, 4);
-        memcpy(&len, mem + iovs + 8 * i + 4, 4);
-        fwrite(mem + base, 1, len, fd == 2 ? stderr : stdout);
+        memcpy(&base, dotr_ptr(iovs + 8 * i, 4), 4);
+        memcpy(&len, dotr_ptr(iovs + 8 * i + 4, 4), 4);
+        fwrite(dotr_ptr(base, len), 1, len, fd == 2 ? stderr : stdout);
         total += len;
     }
-    memcpy(mem + written, &total, 4);
+    memcpy(dotr_ptr(written, 4), &total, 4);
     return 0;
 }
 u32 w2c_wasi__snapshot__preview1_fd_close(struct w2c_wasi__snapshot__preview1 *w, u32 fd)
@@ -107,10 +119,8 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(struct w2c_wasi__snapshot__previ
     (void)w;
     (void)id;
     (void)precision;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    u64 ns = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
-    memcpy(mem + out, &ns, 8);
+    u64 ns = host_ms() * 1000000ull;
+    memcpy(dotr_ptr(out, 8), &ns, 8);
     return 0;
 }
 
@@ -144,6 +154,15 @@ void *dotr_indirect_fallback(uint32_t index)
 /* ---- traps: wasm-rt calls this (WASM_RT_TRAP_HANDLER) before unwinding to the driver's caller.
  * Prints the native call stack, symbolised with atos: wasm2c names each function w2c_game_<name>
  * after the decomp's function, so the stack reads as the game's own call chain. ---- */
+#ifdef __3DS__
+static jmp_buf trap_return;
+
+void dotr_trap_handler(wasm_rt_trap_t code)
+{
+    fprintf(stderr, "dotr-headless: trap (%s)\n", wasm_rt_strerror(code));
+    longjmp(trap_return, (int)code);
+}
+#else
 static sigjmp_buf trap_return;
 
 void dotr_trap_handler(wasm_rt_trap_t code)
@@ -161,19 +180,7 @@ void dotr_trap_handler(wasm_rt_trap_t code)
         backtrace_symbols_fd(frames, n, 2);
     siglongjmp(trap_return, (int)code);
 }
-
-/* ---- PS2 address space ---- */
-static void map_mirror(uint32_t at)
-{
-    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)(mem + at);
-    vm_prot_t cur, max;
-    kern_return_t kr = mach_vm_remap(mach_task_self(), &target, PS2_RAM_SIZE, 0,
-                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                                     (mach_vm_address_t)(uintptr_t)mem, FALSE, &cur, &max,
-                                     VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS)
-        die("could not map the uncached RAM mirror");
-}
+#endif
 
 static void load_elf(const char *path)
 {
@@ -206,39 +213,43 @@ static void load_elf(const char *path)
         if ((uint64_t)vaddr + memsz > PS2_RAM_SIZE)
             die("ELF segment outside PS2 RAM");
         fseek(f, (long)offset, SEEK_SET);
-        if (fread(mem + vaddr, 1, filesz, f) != filesz)
+        if (fread(dotr_ptr(vaddr, filesz), 1, filesz, f) != filesz)
             die("short ELF segment");
-        memset(mem + vaddr + filesz, 0, memsz - filesz);
+        memset(dotr_ptr(vaddr, memsz) + filesz, 0, memsz - filesz);
         printf("[host] loaded ELF segment 0x%06x-0x%06x (%u bytes from file)\n", vaddr, vaddr + memsz,
                filesz);
     }
     fclose(f);
 }
 
-/* Grow the function table to cover the game's code addresses and put each function with a known
- * PS2 address (dotr_fnmap, generated by bind_symbols.py) at the index equal to that address. */
+/* Index every function with a known PS2 address (dotr_fnmap, generated by bind_symbols.py) by
+ * address / 4, for indirect calls through code addresses stored in the game's data
+ * (DO_CALL_INDIRECT in the patched game-impl.h). */
+void **dotr_code;
+uint32_t dotr_code_limit;
+
 static void build_call_table(void)
 {
     wasm_rt_funcref_table_t *t = w2c_game_0x5F_indirect_function_table(&game);
-    uint32_t old = t->size;
-    wasm_rt_funcref_t *data = calloc(CODE_TABLE_SIZE, sizeof *data);
-    if (!data)
+    dotr_code = calloc(CODE_TABLE_SIZE / 4, sizeof *dotr_code);
+    if (!dotr_code)
         die("out of memory for the call table");
-    memcpy(data, t->data, old * sizeof *data);
-    t->data = data;
-    t->size = t->max_size = CODE_TABLE_SIZE;
     uint32_t map = *w2c_game_dotr_fnmap(&game), count;
-    memcpy(&count, mem + *w2c_game_dotr_fnmap_count(&game), 4);
+    memcpy(&count, dotr_ptr(*w2c_game_dotr_fnmap_count(&game), 4), 4);
+    if (t->size >= 0x00100000u)
+        die("wasm function table overlaps the PS2 code addresses");
     unsigned placed = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t addr, index;
-        memcpy(&addr, mem + map + 8 * i, 4);
-        memcpy(&index, mem + map + 8 * i + 4, 4);
-        if (addr < CODE_TABLE_SIZE && addr >= old && index < old && data[index].func) {
-            data[addr] = data[index];
+        memcpy(&addr, dotr_ptr(map + 8 * i, 4), 4);
+        memcpy(&index, dotr_ptr(map + 8 * i + 4, 4), 4);
+        if (addr < CODE_TABLE_SIZE && !(addr & 3) && addr >= t->size && index < t->size &&
+            t->data[index].func) {
+            dotr_code[addr >> 2] = (void *)t->data[index].func;
             placed++;
         }
     }
+    dotr_code_limit = CODE_TABLE_SIZE;
     printf("[host] call table: %u functions placed at their PS2 addresses\n", placed);
 }
 
@@ -274,7 +285,7 @@ static void usage(void)
          "  -v / -vv         log platform events / every stub call");
 }
 
-int main(int argc, char **argv)
+static int run(int argc, char **argv)
 {
     const char *elf = DOTR_DEFAULT_ELF, *iso = NULL;
     int duel = 0, ai0 = 22, ai1 = 22, deck0 = 27, deck1 = 28, frames = 200000, verbose = 0;
@@ -301,22 +312,26 @@ int main(int argc, char **argv)
     if (!iso_open(iso))
         die("cannot open the disc image as ISO9660");
 
+    dotr_segmem_init(); /* before instantiation, which copies the module's data in */
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
     wasm2c_game_instantiate(&game, &env, &wasi);
-    wasm_rt_memory_t *m = w2c_game_memory(&game);
-    mem = m->data;
-    if (m->size < 0x70010000u)
-        die("linear memory does not cover the scratchpad");
-    map_mirror(0x20000000u);
-    map_mirror(0x30000000u);
+    uint32_t stack_top = game.w2c_0x5F_stack_pointer;
+    if (stack_top > 0x08000000u + DOTR_MODULE_SIZE)
+        die("module data and stack do not fit DOTR_MODULE_SIZE");
+    dotr_segmem_report();
     load_elf(elf);
     build_call_table();
 
     w2c_game_dotr_srand(&game, seed);
     int result;
+    u64 start = host_ms();
+#ifdef __3DS__
+    wasm_rt_trap_t trap = (wasm_rt_trap_t)setjmp(trap_return);
+#else
     wasm_rt_trap_t trap = (wasm_rt_trap_t)sigsetjmp(trap_return, 1);
+#endif
     if (trap == WASM_RT_TRAP_NONE) {
         result = (int)w2c_game_dotr_run(&game, (u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1,
                                         (u32)frames, (u32)verbose);
@@ -324,6 +339,39 @@ int main(int argc, char **argv)
         fprintf(stderr, "dotr-headless: trap: %s\n", wasm_rt_strerror(trap));
         result = 3;
     }
+    printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     w2c_game_dotr_report(&game);
+    printf("[host] module stack: %u KB of %u KB used\n",
+           (stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024,
+           DOTR_WASM_STACK / 1024);
     return result;
 }
+
+#ifdef __3DS__
+/* The wasm2c functions keep their locals on the native stack (the main thread's is 32 KB by
+ * default). */
+u32 __stacksize__ = 0x100000;
+
+/* 3DS: the log goes to the top screen; the game files come from the SD card (DOTR_DEFAULT_ELF and
+ * the .iso in DOTR_DEFAULT_ISO_DIR, sdmc:/3ds/dotr/ unless the build says otherwise). */
+int main(int argc, char **argv)
+{
+    gfxInitDefault();
+    consoleInit(GFX_TOP, NULL);
+    int result = run(argc, argv);
+    printf("\n[host] exit code %d. Press START to quit.\n", result);
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START)
+            break;
+        gspWaitForVBlank();
+    }
+    gfxExit();
+    return result;
+}
+#else
+int main(int argc, char **argv)
+{
+    return run(argc, argv);
+}
+#endif

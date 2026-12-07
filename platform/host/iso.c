@@ -4,33 +4,33 @@
 #include "iso.h"
 
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <unistd.h>
 
-static int iso_fd = -1;
+static FILE *iso_file;
 static uint32_t root_sector, root_size;
 
 static int read_at(uint64_t pos, void *dst, size_t len)
 {
-    ssize_t n = pread(iso_fd, dst, len, (off_t)pos);
-    return n < 0 ? 0 : (int)n;
+    /* stdio rather than pread: the same code runs on newlib (3DS), where the SD card is a FILE */
+    if (fseeko(iso_file, (off_t)pos, SEEK_SET) != 0)
+        return 0;
+    return (int)fread(dst, 1, len, iso_file);
 }
 
 int iso_open(const char *path)
 {
     unsigned char pvd[2048];
-    iso_fd = open(path, O_RDONLY);
-    if (iso_fd < 0)
+    iso_file = fopen(path, "rb");
+    if (!iso_file)
         return 0;
     if (read_at(16 * 2048, pvd, sizeof pvd) != (int)sizeof pvd || pvd[0] != 1 ||
         memcmp(pvd + 1, "CD001", 5) != 0) {
-        close(iso_fd);
-        iso_fd = -1;
+        fclose(iso_file);
+        iso_file = NULL;
         return 0;
     }
     /* root directory record at offset 156 of the primary volume descriptor */
@@ -109,7 +109,7 @@ int iso_find(const char *path, uint32_t *sector, uint32_t *size)
 static int iso_find_exact(const char *path, uint32_t *sector, uint32_t *size)
 {
     char tmp[256];
-    if (iso_fd < 0)
+    if (!iso_file)
         return 0;
     const char *colon = strchr(path, ':');
     if (colon)

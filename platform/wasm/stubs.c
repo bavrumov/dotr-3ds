@@ -33,8 +33,12 @@ void dotr_stub_hit(uint32_t address) { count(address, 0); }
 
 DOTR_EXPORT(dotr_indirect_miss) void dotr_overlay_call(uint32_t address) { count(address, 1); }
 
+extern uint32_t dotr_heap_high;
+
 DOTR_EXPORT(dotr_report) void dotr_report(void)
 {
+    dotr_log("[report] heap high-water 0x%08x (%u KB used)\n", dotr_heap_high,
+             (dotr_heap_high - 0x05000000u) / 1024);
     int stubs = 0, overlays = 0;
     for (int i = 0; i < SLOTS && seen[i].count; i++)
         seen[i].kind ? overlays++ : stubs++;

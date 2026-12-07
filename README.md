@@ -53,5 +53,19 @@ library stub and overlay call it made. The exit code is 0 when a duel ends.
 
 Pipeline: decomp C to wasm32 bitcode (`tools/wasmcc.py`, which widens `long` to the EE's 64 bits),
 then `tools/bind_symbols.py` binds symbols to their PS2 addresses, then wasm-ld, then wasm2c
-(`tools/patch_wasm2c.py`), then host clang. wasm linear memory is the PS2 address space, because
-macOS arm64 cannot map memory below 4 GiB. See the KB for the details.
+(`tools/patch_wasm2c.py`), then host clang. wasm linear memory addresses are PS2 addresses, because
+macOS arm64 cannot map memory below 4 GiB. The host backs only the regions the game uses (about
+42 MB) behind a 16 MB segment table (`platform/host/segmem.c`), the same layout the 3DS uses.
+`-DDOTR_SEG_CHECK=OFF` drops the per-access region check (on by default on macOS). See the KB.
+
+## Headless 3DS build (same duel, log on the top screen)
+Needs devkitPro (the macOS `devkitpro-pacman` installer, then `sudo dkp-pacman -S 3ds-dev`) and the
+macOS build above, which generates the C in `build/w2c`.
+
+```sh
+make -C platform/3ds -j        # -> platform/3ds/dotr-headless.3dsx
+```
+
+Copy `dotr-headless.3dsx` to `sdmc:/3ds/`, and the decomp's `out/ntsc-u/SLUS_205.15` and the `.iso`
+to `sdmc:/3ds/dotr/` (never committed). Launch it from the Homebrew Launcher. `DOTR_SEG_CHECK=1`
+builds with the region check.

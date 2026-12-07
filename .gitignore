@@ -1,5 +1,7 @@
 *.iso
 build/
+build-*/
+*.3dsx
 out/
 .tooling/
 .DS_Store
