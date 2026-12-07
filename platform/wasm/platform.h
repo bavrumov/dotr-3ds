@@ -1,0 +1,40 @@
+/* Platform layer compiled to wasm32 together with the decomp.
+ *
+ * The decomp's C runs in a wasm32 linear memory whose addresses are the PS2's: 32-bit pointers,
+ * PS2 main RAM at 0-32 MB (the ELF is loaded at 0x100000 by the host), the EE/GS register windows
+ * at 0x10000000/0x12000000 and the scratchpad at 0x70000000, all plain memory. This file declares
+ * the few services the native host provides (imports from module "env") and shared helpers. */
+#ifndef DOTR_PLATFORM_H
+#define DOTR_PLATFORM_H
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define DOTR_IMPORT(name) __attribute__((import_module("env"), import_name(#name)))
+#define DOTR_EXPORT(name) __attribute__((export_name(#name)))
+
+/* ---- host services (platform/host/main.c) ---- */
+DOTR_IMPORT(host_write) void host_write(int fd, const char *text, int length);
+/* Looks a disc path up in the ISO9660 image ("cdrom0:\\DATA\\X.MRG;1", "./MERGE/x.mrg", ...).
+ * Returns 1 and the first sector and byte size, or 0. */
+DOTR_IMPORT(host_disc_find) int host_disc_find(const char *path, uint32_t *sector, uint32_t *size);
+/* Copies length bytes from disc byte position sector * 2048 + offset to dst; returns bytes read. */
+DOTR_IMPORT(host_disc_read) int host_disc_read(uint32_t sector, uint32_t offset, void *dst, uint32_t length);
+DOTR_IMPORT(host_exit) void host_exit(int code);
+
+/* ---- logging ---- */
+void dotr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void dotr_vlog(const char *fmt, va_list ap);
+extern int dotr_verbose; /* 0 quiet, 1 platform events, 2 every stub hit */
+
+/* ---- platform state shared between the files ---- */
+void dotr_platform_frame(void); /* once per frame: vertical-sync interrupts and callbacks */
+void dotr_overlay_call(uint32_t address);
+void dotr_heap_init(void);
+
+/* Function pointers in wasm are table indices; the host places every function with a known PS2
+ * address at the table index equal to that address, so both kinds of value can be called. */
+typedef int (*dotr_fn)(int);
+
+#endif

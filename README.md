@@ -32,3 +32,26 @@ docker run --rm -v $PWD/dotr-decompilation:/work -v $PWD/../dotr-3ds/host-shim:/
   'cmake -S . -B build/host-arm64 -DCMAKE_C_FLAGS="-D_GNU_SOURCE -include /shim/map32.h -fno-pie" -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
    && cmake --build build/host-arm64 -j10 && ctest --test-dir build/host-arm64 -j10 --timeout 60'
 ```
+
+## Headless macOS build (AI vs AI duel, no graphics)
+`dotr-headless` compiles every decomp source (read in place) plus `platform/` into one native
+arm64 executable and plays a duel with both sides on the AI. It loads the game's ELF from the
+decomp's `out/` and reads files from the ISO at run time. Nothing from the disc is compiled in.
+
+Prerequisites: Xcode command-line tools, `brew install cmake llvm lld wabt wasi-libc wasi-runtimes`,
+and the decomp with `make prepare` done (see above), so that `out/ntsc-u/SLUS_205.15` exists.
+
+```sh
+cmake -S . -B build && cmake --build build -j && ./build/dotr-headless
+```
+
+The default paths are `../dotr-decompilation` and the ISO directory next
+to it. Override them with `-DDOTR_DECOMP=... -DDOTR_ISO_DIR=...` or at run time with `--elf`/`--iso`.
+`./build/dotr-headless -h` lists the options (decks, AI controllers, seed, frame limit, `-v` levels).
+It prints each turn's phase changes and LP, then the winner and final LP. It also lists every
+library stub and overlay call it made. The exit code is 0 when a duel ends.
+
+Pipeline: decomp C to wasm32 bitcode (`tools/wasmcc.py`, which widens `long` to the EE's 64 bits),
+then `tools/bind_symbols.py` binds symbols to their PS2 addresses, then wasm-ld, then wasm2c
+(`tools/patch_wasm2c.py`), then host clang. wasm linear memory is the PS2 address space, because
+macOS arm64 cannot map memory below 4 GiB. See the KB for the details.

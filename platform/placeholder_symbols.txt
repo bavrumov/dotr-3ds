@@ -1,0 +1,63 @@
+# Host-only names the decomp's headers use in their non-__MWERKS__ branches instead of a fixed
+# address, bound back to the address the __MWERKS__ branch uses (see each header).
+# Names ending in _XXXXXXXX are bound to that address automatically and are not listed here.
+# name                          PS2 address
+dotr_camp_2d_work               0x01ed0000  # camp_2d.h: DOTR_CAMP_2D_AT(a) = bytes + (a - 0x01ED0000)
+dotr_camp_bun_hyouji_work       0x01ed0000  # camp_bun_hyouji.h
+dotr_camp_entry_work            0x01ed0000  # camp_entry.h
+dotr_camp_ivent_ga_work         0x01ed0000  # camp_ivent_ga.h
+dotr_camp_ivent_window_work     0x01ed0000  # camp_ivent_window.h
+dotr_camp_leader_model_work     0x01ed0000  # camp_leader_model.h
+dotr_camp_ship_route_work       0x01ed0000  # camp_ship_route.h
+dotr_camp_teki_window_work      0x01ed0000  # camp_teki_window.h
+dotr_taku_window_work           0x01ed0000  # taku_window.h
+dotr_tkcamp_work                0x01ed0000  # tkcamp_act.h
+dotr_shslot_demo_deck           0x01ed0000  # shslot.h
+dotr_card_save_icon             0x01e301e0  # card_save.h
+dotr_custpane_save              0x00a9c000  # custom_panes.h
+dotr_tkcamp_board               0x00299e10  # tkcamp_act.h: data_00299e10_tkcamp is byte 0
+dotr_walk_sort_pad              0x70000000  # item_walks.h (scratchpad)
+dotr_model_pad                  0x70000000  # model_draw.h
+dotr_setup_pad                  0x70000000  # model_setup.h
+dotr_motion_pad                 0x70000000  # motion_items.h
+dotr_model_methods_spr          0x70000000  # model_methods.h
+dotr_rh_model_cpu_spr           0x70000000  # rh_model_cpu.h
+dotr_rh_motion_setup_spr        0x70000000  # rh_motion_setup.h
+dotr_pool_overlay               0x01e00000  # pool_table.h
+dotr_movie_vblank_csr           0x12001000  # movie_vblank.h (GS CSR)
+dotr_camp_3d_spots_work         0x01ed0000  # camp_3d_spots.h
+dotr_camp_ivent_name_work       0x01ed0000  # camp_ivent_name.h
+dotr_camp_ivent_work            0x01ed0000  # camp_ivent.h
+dotr_camp_name_set_work         0x01ed0000  # camp_name_set.h
+dotr_camp_sinema_cut_work       0x01ed0000  # camp_sinema_cut.h
+dotr_camp_st_window_work        0x01ed0000  # camp_st_window.h
+dotr_camp_system_work           0x01ed0000  # camp_system.h
+dotr_camp_2d_board              0x00299e10  # data_00299e10_* views of the campaign board
+dotr_camp_bun_hyouji_board      0x00299e10
+dotr_camp_ivent_board           0x00299e10
+dotr_camp_ivent_ga_board        0x00299e10
+dotr_camp_ivent_window_board    0x00299e10
+dotr_card_save_board            0x00299e10
+dotr_custom_proc_control        0x00317490  # custom_duel_proc.h: data_00317490_customproc
+dotr_custom_proc_work           0x00a9c000  # custom_duel_proc.h: DOTR_CUSTOM_PROC
+dotr_life_set_block             0x00a9c000  # custom_life_set.h
+dotr_menu_top_block             0x00a9c000  # custom_menu_top.h
+dotr_mapgraph_cursor            0x00a9c08f  # map_edit_graph.h
+dotr_title_state                0x00317250  # title_pipes.h: gSzGame_gl
+dotr_trade_bag_state            0x00317490  # trade_bag.h: data_00317490_tradebag
+dotr_trade_bag_ptrs             0x00317b68  # trade_bag.h: the words at +0x6d8 of that block
+dotr_movie_vblank_state         0x00350340  # movie_vblank.h: isCountVblank_vblank
+dotr_debug_host_frame           0x04000000  # debug_capture.h
+dotr_walk_pad                   0x70000000  # item_walks.h
+# Host emulations of register windows with their own indexing (addr & 0xffff, or >> 4): no PS2
+# address reproduces them, so they get private scratch memory outside the PS2 map.
+dotr_sound_host_memory          0x0f000000
+dotr_sound_host_regs            0x0f010000
+dotr_vibuf_host_regs            0x0f020000
+# The VU0 register file as the headers' host branches name it (rh_geom_ops.h, rh_model_cpu.h);
+# platform/wasm/vu0.c keeps vf0-vf31 at the same address so all VU0 code shares one register file.
+dotr_rh_geom_ops_vf             0x0f030000
+dotr_rh_model_cpu_vf            0x0f030000
+dotr_rh_model_cpu_vi1           0x0f030200
+dotr_rh_model_cpu_vumem         0x0f040000  # VU memory as rh_model_cpu.h's host branch indexes it
+dotr_texture_callbacks_base     0x0f050000  # a pointer variable; zero, as the PS2 uses the word itself
