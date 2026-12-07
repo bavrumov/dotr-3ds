@@ -38,7 +38,7 @@ static struct region *seg_region[256];
 
 static void fail(const char *what, uint32_t a)
 {
-    fprintf(stderr, "dotr: %s 0x%08x\n", what, a);
+    fprintf(stderr, "dotr: %s 0x%08x\n", what, (unsigned)a);
     exit(2);
 }
 
@@ -79,7 +79,7 @@ void dotr_segmem_report(void)
     uint32_t total = 0;
     for (unsigned i = 0; i < NREGIONS; i++)
         total += regions[i].size;
-    printf("[host] PS2 address space: %u regions, %u KB allocated\n", (unsigned)NREGIONS, total / 1024);
+    printf("[host] PS2 address space: %u regions, %u KB allocated\n", (unsigned)NREGIONS, (unsigned)(total / 1024));
 }
 
 /* Lowest byte of the module's stack the run has written (the stack grows down to the data). */

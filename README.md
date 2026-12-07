@@ -67,5 +67,6 @@ make -C platform/3ds -j        # -> platform/3ds/dotr-headless.3dsx
 ```
 
 Copy `dotr-headless.3dsx` to `sdmc:/3ds/`, and the decomp's `out/ntsc-u/SLUS_205.15` and the `.iso`
-to `sdmc:/3ds/dotr/` (never committed). Launch it from the Homebrew Launcher. `DOTR_SEG_CHECK=1`
+to `sdmc:/3ds/dotr/` (never committed). Launch it from the Homebrew Launcher. The log also goes to
+`sdmc:/3ds/dotr/dotr-headless.log`. `DOTR_SEG_CHECK=1`
 builds with the region check.

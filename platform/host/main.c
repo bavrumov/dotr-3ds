@@ -13,6 +13,7 @@
 #include <setjmp.h>
 #ifdef __3DS__
 #include <3ds.h>
+#include <sys/iosupport.h>
 #else
 #include <execinfo.h>
 #include <mach-o/dyld.h>
@@ -216,8 +217,8 @@ static void load_elf(const char *path)
         if (fread(dotr_ptr(vaddr, filesz), 1, filesz, f) != filesz)
             die("short ELF segment");
         memset(dotr_ptr(vaddr, memsz) + filesz, 0, memsz - filesz);
-        printf("[host] loaded ELF segment 0x%06x-0x%06x (%u bytes from file)\n", vaddr, vaddr + memsz,
-               filesz);
+        printf("[host] loaded ELF segment 0x%06x-0x%06x (%u bytes from file)\n", (unsigned)vaddr,
+               (unsigned)(vaddr + memsz), (unsigned)filesz);
     }
     fclose(f);
 }
@@ -285,6 +286,21 @@ static void usage(void)
          "  -v / -vv         log platform events / every stub call");
 }
 
+/* The duel, with traps unwinding back here (its own frame, so nothing live across setjmp). */
+static int run_duel(u32 duel, u32 ai0, u32 ai1, u32 deck0, u32 deck1, u32 frames, u32 verbose)
+{
+#ifdef __3DS__
+    wasm_rt_trap_t trap = (wasm_rt_trap_t)setjmp(trap_return);
+#else
+    wasm_rt_trap_t trap = (wasm_rt_trap_t)sigsetjmp(trap_return, 1);
+#endif
+    if (trap != WASM_RT_TRAP_NONE) {
+        fprintf(stderr, "dotr-headless: trap: %s\n", wasm_rt_strerror(trap));
+        return 3;
+    }
+    return (int)w2c_game_dotr_run(&game, duel, ai0, ai1, deck0, deck1, frames, verbose);
+}
+
 static int run(int argc, char **argv)
 {
     const char *elf = DOTR_DEFAULT_ELF, *iso = NULL;
@@ -325,25 +341,14 @@ static int run(int argc, char **argv)
     build_call_table();
 
     w2c_game_dotr_srand(&game, seed);
-    int result;
     u64 start = host_ms();
-#ifdef __3DS__
-    wasm_rt_trap_t trap = (wasm_rt_trap_t)setjmp(trap_return);
-#else
-    wasm_rt_trap_t trap = (wasm_rt_trap_t)sigsetjmp(trap_return, 1);
-#endif
-    if (trap == WASM_RT_TRAP_NONE) {
-        result = (int)w2c_game_dotr_run(&game, (u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1,
-                                        (u32)frames, (u32)verbose);
-    } else {
-        fprintf(stderr, "dotr-headless: trap: %s\n", wasm_rt_strerror(trap));
-        result = 3;
-    }
+    int result = run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
+                          (u32)verbose);
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     w2c_game_dotr_report(&game);
     printf("[host] module stack: %u KB of %u KB used\n",
-           (stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024,
-           DOTR_WASM_STACK / 1024);
+           (unsigned)((stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024),
+           (unsigned)(DOTR_WASM_STACK / 1024));
     return result;
 }
 
@@ -354,10 +359,45 @@ u32 __stacksize__ = 0x100000;
 
 /* 3DS: the log goes to the top screen; the game files come from the SD card (DOTR_DEFAULT_ELF and
  * the .iso in DOTR_DEFAULT_ISO_DIR, sdmc:/3ds/dotr/ unless the build says otherwise). */
+/* Everything written to stdout/stderr also goes to DOTR_LOG on the SD card, so a run can be read
+ * back over ftpd (or from an emulator's SD folder) instead of off the screen. */
+#define DOTR_LOG DOTR_SD_DIR "/dotr-headless.log"
+static FILE *log_file;
+static devoptab_t tee_out, tee_err;
+static const devoptab_t *console_out, *console_err;
+
+static ssize_t tee_write(const devoptab_t *console, struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    if (log_file) {
+        fwrite(ptr, 1, len, log_file);
+        fflush(log_file);
+    }
+    return console->write_r(r, fd, ptr, len);
+}
+static ssize_t tee_out_write(struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    return tee_write(console_out, r, fd, ptr, len);
+}
+static ssize_t tee_err_write(struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    return tee_write(console_err, r, fd, ptr, len);
+}
+
 int main(int argc, char **argv)
 {
     gfxInitDefault();
     consoleInit(GFX_TOP, NULL);
+    log_file = fopen(DOTR_LOG, "w");
+    console_out = devoptab_list[STD_OUT];
+    console_err = devoptab_list[STD_ERR];
+    tee_out = *console_out;
+    tee_out.write_r = tee_out_write;
+    tee_err = *console_err;
+    tee_err.write_r = tee_err_write;
+    devoptab_list[STD_OUT] = &tee_out;
+    devoptab_list[STD_ERR] = &tee_err;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("[host] log: %s\n", log_file ? DOTR_LOG : "(could not open the log file)");
     int result = run(argc, argv);
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {
@@ -366,6 +406,8 @@ int main(int argc, char **argv)
             break;
         gspWaitForVBlank();
     }
+    if (log_file)
+        fclose(log_file);
     gfxExit();
     return result;
 }

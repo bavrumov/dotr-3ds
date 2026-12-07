@@ -5,7 +5,8 @@
 #   make -C platform/3ds -j                          # needs devkitPro with the 3ds-dev group
 #
 # Copy dotr-headless.3dsx to sdmc:/3ds/, and the game's ELF (the decomp's out/ntsc-u/SLUS_205.15)
-# and the .iso to sdmc:/3ds/dotr/. Neither is part of the build.
+# and the .iso to sdmc:/3ds/dotr/. Neither is part of the build. The log is also written to
+# sdmc:/3ds/dotr/dotr-headless.log.
 
 DEVKITPRO ?= /opt/devkitpro
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
@@ -28,12 +29,13 @@ SD_DIR ?= sdmc:/3ds/dotr
 ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 DEFS := -D__3DS__ -DDOTR_WASM_STACK=$(DOTR_WASM_STACK) -DDOTR_MODULE_SIZE=$(DOTR_MODULE_SIZE) \
 	-DWASM_RT_USE_MMAP=0 -DWASM_RT_MEMCHECK_BOUNDS_CHECK=1 \
-	-DDOTR_DEFAULT_ELF='"$(SD_DIR)/SLUS_205.15"' -DDOTR_DEFAULT_ISO_DIR='"$(SD_DIR)"'
+	-DDOTR_SD_DIR='"$(SD_DIR)"' -DDOTR_DEFAULT_ELF='"$(SD_DIR)/SLUS_205.15"' \
+	-DDOTR_DEFAULT_ISO_DIR='"$(SD_DIR)"'
 # DOTR_SEG_CHECK=1 checks every memory access against the mapped regions (slower).
 ifeq ($(DOTR_SEG_CHECK),1)
 DEFS += -DDOTR_SEG_CHECK
 endif
-INCS := -I$(W2C) -I$(WASM_RT_INCLUDE) -I$(WASM_RT_SRC) -I$(ROOT)/platform/host -I$(CTRULIB)/include
+INCS := -Iinclude -I$(W2C) -I$(WASM_RT_INCLUDE) -I$(WASM_RT_SRC) -I$(ROOT)/platform/host -I$(CTRULIB)/include
 CFLAGS := $(ARCH) -O2 -g -std=gnu11 -ffunction-sections -fdata-sections $(DEFS) $(INCS)
 LDFLAGS := $(ARCH) -specs=3dsx.specs -g -Wl,--gc-sections -L$(CTRULIB)/lib
 
