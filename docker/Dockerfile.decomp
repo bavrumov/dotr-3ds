@@ -1,0 +1,14 @@
+# Native arm64 Linux env for the DOTR decomp on Apple Silicon (no x86 emulation needed).
+# The decomp pins x86-64 tools; we keep its files (it fingerprints them) and redirect launches
+# (tools/run_upstream.py) to equivalents that run here:
+#   wibo-x86_64 -> wibo-i686 under qemu-i386 (runs mwccps2.exe)
+#   pinned x86 binutils-mipsel 2.38 -> Ubuntu 22.04's arm64 binutils-mipsel 2.38
+# Byte-identical match/rebuild output is what validates the substitution.
+FROM ubuntu:22.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      python3 make cmake build-essential dpkg ca-certificates curl git qemu-user binutils-mipsel-linux-gnu \
+ && rm -rf /var/lib/apt/lists/*
+ARG WIBO_SHA256=2575d3b0a2f408b2c2b0850db56f1af5d005a138394a6774eba77b6708ecc304
+RUN curl -fsSL -o /opt/wibo-i686 https://github.com/decompals/wibo/releases/download/1.2.0/wibo-i686 \
+ && echo "${WIBO_SHA256}  /opt/wibo-i686" | sha256sum -c - && chmod +x /opt/wibo-i686
+WORKDIR /work
