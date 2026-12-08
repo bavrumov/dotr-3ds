@@ -200,14 +200,68 @@ static const char *dump_dir;
 static int dump_every;
 #define DUMP_MAX 64
 static int dump_list[DUMP_MAX], dump_count;
-static uint32_t dump_px[640 * 512];
+static uint32_t *dump_px; /* 640 x 512, allocated on first dump */
 static int trace_frame = -1; /* --gs-trace F: print frame F's primitives */
+
+/* GS time per frame, split by whether the frame was rasterized (3DS: every gs_every-th). */
+static u32 gs_us_frame;
+static u64 gs_us_draw, gs_us_nodraw;
+static int gs_frames_draw, gs_frames_nodraw;
+static u32 gs_us_draw_max;
 
 void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 {
     (void)env;
+    u64 t0 = host_us();
     gs_dma(chan, addr, qwc);
+    gs_us_frame += (u32)(host_us() - t0);
 }
+
+static void gs_report(void)
+{
+    if (gs_frames_draw)
+        printf("[gs] %d drawn frames: mean %.1f ms, max %.1f\n", gs_frames_draw,
+               gs_us_draw / 1000.0 / gs_frames_draw, gs_us_draw_max / 1000.0);
+    if (gs_frames_nodraw)
+        printf("[gs] %d undrawn frames: mean %.2f ms\n", gs_frames_nodraw,
+               gs_us_nodraw / 1000.0 / gs_frames_nodraw);
+}
+
+#ifdef __3DS__
+/* Top screen: the frame just drawn, sampled from 640x448 to 400x240. The top framebuffer is
+ * BGR8, stored in columns of 240 pixels from the bottom of the screen up. */
+static int gs_every = 4; /* rasterize and show every gs_every-th frame */
+
+/* Buttons seen held at any sample since the game last read the pad. A drawn frame can take far
+ * longer than a button tap, so sampling only at frame boundaries misses presses; the latch makes
+ * every press last at least one game frame (its release then gives the game its edge). */
+static u32 keys_latch;
+static void poll_keys(void)
+{
+    hidScanInput();
+    keys_latch |= hidKeysHeld();
+}
+static uint32_t top_px[400 * 240];
+static void present_top(void)
+{
+    if (!gs_display_drawn(top_px, 400, 240))
+        return;
+    u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    for (int x = 0; x < 400; x++) {
+        u8 *col = fb + x * 240 * 3;
+        for (int y = 0; y < 240; y++) {
+            uint32_t v = top_px[y * 400 + x];
+            u8 *p = col + (239 - y) * 3;
+            p[0] = (u8)(v >> 16);
+            p[1] = (u8)(v >> 8);
+            p[2] = (u8)v;
+        }
+    }
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    poll_keys();
+}
+#endif
 
 static int dump_wanted(int f)
 {
@@ -231,6 +285,8 @@ static void dump_frame(int f)
            s->pixels, s->clut_loads, s->zfail, s->afail, s->datefail);
     gs_debug();
     int w, h;
+    if (!dump_px && !(dump_px = malloc(640 * 512 * sizeof *dump_px)))
+        return;
     if (!gs_display(dump_px, &w, &h)) {
         printf("[gs] frame %d: no display buffer yet\n", f);
         return;
@@ -256,6 +312,23 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     int f = (int)frame;
     if (f >= 0 && dump_wanted(f))
         dump_frame(f);
+    if (f >= 0) {
+        if (gs_draw) {
+            gs_us_draw += gs_us_frame;
+            gs_frames_draw++;
+            if (gs_us_frame > gs_us_draw_max)
+                gs_us_draw_max = gs_us_frame;
+        } else {
+            gs_us_nodraw += gs_us_frame;
+            gs_frames_nodraw++;
+        }
+    }
+#ifdef __3DS__
+    if (f >= 0 && gs_draw)
+        present_top();
+    gs_draw = (f + 1) % gs_every == 0;
+#endif
+    gs_us_frame = 0;
     gs_stats_reset();
     gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
     if (f >= 0 && f < FRAME_MAX) {
@@ -276,7 +349,8 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
             svcSleepThread((s64)(target - t) * 1000);
     }
     hidScanInput();
-    u32 keys = hidKeysHeld();
+    u32 keys = hidKeysHeld() | keys_latch;
+    keys_latch = 0;
     pad_3ds = pad_from_3ds(keys);
     int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
 #else
@@ -598,6 +672,9 @@ static int run(int argc, char **argv)
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
     gs_init();
+#ifdef __3DS__
+    gs_poll_hook = poll_keys;
+#endif
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
@@ -616,6 +693,7 @@ static int run(int argc, char **argv)
                                  (u32)verbose);
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
+    gs_report();
     w2c_game_dotr_report(&game);
     printf("[host] module stack: %u KB of %u KB used\n",
            (unsigned)((stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024),
@@ -662,28 +740,14 @@ static ssize_t tee_err_write(struct _reent *r, void *fd, const char *ptr, size_t
 int main(int argc, char **argv)
 {
     gfxInitDefault();
-    /* Bottom screen: a fixed controls card (a second text console; no image, no extra memory
-     * beyond the framebuffer the screen already has). Keep in step with docs/controls.md and
-     * pad_from_3ds. Lines stay under the 40 columns. Then the top console takes over stdout. */
-    static PrintConsole bottom, top;
+    /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
+     * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
+     * step with docs/controls.md and pad_from_3ds. */
+    static PrintConsole bottom;
     consoleInit(GFX_BOTTOM, &bottom);
-    printf("\x1b[1;1H\x1b[33mDotR 3DS - controls\x1b[0m\n\n"
-           " 3DS            PS2\n"
-           " -------------  -----------------\n"
-           " A              Cross   (confirm)\n"
-           " B              Circle\n"
-           " X              Triangle\n"
-           " Y              Square\n"
-           " L / R          L1 / R1\n"
-           " ZL / ZR        L2 / R2 (New 3DS)\n"
-           " D-pad, Circle  D-pad\n"
-           " START          START\n"
-           " SELECT         SELECT\n\n"
-           " \x1b[33mL+R+START\x1b[0m      quit\n"
-           " \x1b[33mhold L\x1b[0m at launch: AI test duel\n\n"
-           " Nothing is drawn yet: the top\n"
-           " screen shows the game's log.\n");
-    consoleInit(GFX_TOP, &top);
+    printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
+           "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
+           "hold L at launch: AI test duel\n\n");
     log_file = fopen(DOTR_LOG, "w");
     console_out = devoptab_list[STD_OUT];
     console_err = devoptab_list[STD_ERR];

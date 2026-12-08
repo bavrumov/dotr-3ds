@@ -17,6 +17,15 @@ void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc);
  * Returns 0 if no display is set yet. */
 int gs_display(uint32_t *rgba, int *w, int *h);
 
+/* The frame buffer drawn this frame, sampled to dw x dh. Returns 0 if there is none yet. */
+int gs_display_drawn(uint32_t *rgba, int dw, int dh);
+
+/* 0: keep transfers, CLUT loads and register state but skip rasterizing (frames not shown). */
+extern int gs_draw;
+
+/* Called every few primitives while drawing (3DS: sample the buttons during long frames). */
+extern void (*gs_poll_hook)(void);
+
 /* Per-frame counters, reset by gs_stats_reset. */
 struct gs_stats {
     unsigned kicks, tags, direct_qw, unpacks, mscal, mpg, image_qw;

@@ -9,6 +9,8 @@
 
 struct gs_stats gs_stats;
 int gs_trace;
+int gs_draw = 1;
+void (*gs_poll_hook)(void);
 void gs_stats_reset(void) { memset(&gs_stats, 0, sizeof gs_stats); }
 
 /* ---------------------------------------------------------------------------------------------
@@ -650,8 +652,11 @@ static void vertex_kick(int draw)
     vq[vcount++] = v;
     if (vcount < need[prim])
         return;
+    draw = draw && gs_draw;
     if (draw)
         gs_stats.prims[prim]++;
+    if (draw && gs_poll_hook && (gs_stats.prims[prim] & 15) == 0)
+        gs_poll_hook();
     if (draw && gs_trace)
         printf("[gst] prim %u attr %03llx rgba %08x xy (%d,%d)-(%d,%d) uv (%d,%d)-(%d,%d) tex0 %016llx "
                "frame %llx alpha %llx test %llx zbuf %llx\n",
@@ -1016,6 +1021,28 @@ int gs_display(uint32_t *rgba, int *w, int *h)
         }
     *w = width;
     *h = height;
+    return 1;
+}
+
+/* The frame buffer drawn this frame (FRAME_1, as the draw environment set it), sampled nearest
+ * to dw x dh, as 0xAABBGGRR. Unlike gs_display this does not wait a frame for the swap. */
+int gs_display_drawn(uint32_t *rgba, int dw, int dh)
+{
+    uint64_t frame = r.c[0].frame;
+    uint32_t fbp = bits(frame, 0, 9) * 32, fbw = bits(frame, 16, 6), psm = bits(frame, 24, 6);
+    if (!fbw)
+        return 0;
+    int sw = (int)fbw * 64 > 640 ? 640 : (int)fbw * 64, sh = 448;
+    for (int y = 0; y < dh; y++) {
+        uint32_t sy = (uint32_t)((y * sh + sh / 2) / dh);
+        for (int x = 0; x < dw; x++) {
+            uint32_t sx = (uint32_t)((x * sw + sw / 2) / dw);
+            uint32_t v = read_px(fbp, fbw, psm, sx, sy);
+            if (psm == PSMCT16 || psm == PSMCT16S)
+                v = expand16(v, 0x80ull << 32 | 0x80);
+            rgba[y * dw + x] = v;
+        }
+    }
     return 1;
 }
 
