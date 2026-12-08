@@ -29,6 +29,7 @@ static C3D_RenderTarget *target;
 static DVLB_s *dvlb;
 static shaderProgram_s prog;
 static struct gpu_vertex *vbo;
+static u64 wait_ticks; /* CPU time spent waiting for the GPU or vsync */
 static int vbo_hi; /* vertices written this frame (flushed before the GPU reads them) */
 
 /* citro3D's context begins with its GX queue (citro3d internal.h); there's no public accessor */
@@ -70,8 +71,10 @@ static void barrier(void)
     WD("barrier");
     flush_vbo();
     C3D_FrameSplit(0);
+    u64 t0 = svcGetSystemTick();
     gxCmdQueueRun(QUEUE);
     gxCmdQueueWait(QUEUE, -1);
+    wait_ticks += svcGetSystemTick() - t0;
     gxCmdQueueStop(QUEUE);
     gxCmdQueueClear(QUEUE); /* stays stopped, as citro3D expects inside a frame */
 }
@@ -223,7 +226,9 @@ static void write_shot(void)
 static void frame_begin(void)
 {
     WD("C3D_FrameBegin");
+    u64 t0 = svcGetSystemTick();
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    wait_ticks += svcGetSystemTick() - t0;
     WD("frame_begin done");
     if (shot_buf)
         write_shot();
@@ -316,4 +321,12 @@ int gs_c3d_queue_kick(void)
     default: gxCmdQueueInterrupt(GSPGPU_EVENT_DMA); break;
     }
     return 1;
+}
+
+/* Microseconds spent waiting for the GPU (and vsync) since the last call. */
+unsigned gs_c3d_wait_us(void)
+{
+    u64 t = wait_ticks;
+    wait_ticks = 0;
+    return (unsigned)(t / (SYSCLOCK_ARM11 / 1000000));
 }

@@ -214,6 +214,7 @@ void gs_c3d_screenshot(void);
 void gs_c3d_queue_state(unsigned *num, unsigned *cur, unsigned *last);
 void gs_c3d_queue_dump(char *buf, unsigned size);
 int gs_c3d_queue_kick(void);
+unsigned gs_c3d_wait_us(void);
 static double gpu_ms_sum, gpu_ms_max;
 #endif
 
@@ -326,6 +327,36 @@ static void dump_frame(int f)
     fclose(out);
 }
 
+#ifdef __3DS__
+/* A timing line every PERF_EVERY frames, so a crash or a hard power-off still leaves numbers:
+ * mean and worst frame, and where the mean went (game logic, GS translation on the CPU, of it
+ * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
+#define PERF_EVERY 600
+static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n; } perf;
+static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms)
+{
+    static u32 dec_before;
+    perf.total += total_us;
+    perf.gs += gs_us;
+    perf.wait += gs_c3d_wait_us();
+    perf.disc += disc_us;
+    perf.gpu += gpu_ms;
+    if (total_us > perf.worst)
+        perf.worst = total_us;
+    if (++perf.n < PERF_EVERY)
+        return;
+    double n = perf.n;
+    u32 dec = gs_hw_stats.decode_us + gs_hw_stats.hash_us;
+    printf("[perf] %d fr: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, disc %.1f; "
+           "gpu %.1f\n",
+           perf.n, perf.total / 1e3 / n, perf.worst / 1e3,
+           (double)(perf.total - perf.gs - perf.disc) / 1e3 / n, (double)(perf.gs - perf.wait) / 1e3 / n,
+           (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.disc / 1e3 / n, perf.gpu / n);
+    dec_before = dec;
+    memset(&perf, 0, sizeof perf);
+}
+#endif
+
 /* ---- imports: env ---- */
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
@@ -339,6 +370,10 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         gs_us_frame += (u32)(host_us() - t0);
 #ifdef __3DS__
         float g = gs_c3d_gpu_ms();
+        static u64 perf_prev;
+        if (f >= 0 && perf_prev) /* wall time from the last frame mark: game, GS and waits */
+            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g);
+        perf_prev = now;
         gpu_ms_sum += g;
         if (g > gpu_ms_max)
             gpu_ms_max = g;
@@ -706,6 +741,7 @@ static int run(int argc, char **argv)
                     dump_list[dump_count++] = (int)strtol(l, &e, 10);
         }
         else if (!strcmp(a, "--gpu-sim")) gpu_on = 1;
+        else if (!strcmp(a, "--no-draw")) { extern int gs_draw; gs_draw = 0; } /* logic and GS state only */
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
