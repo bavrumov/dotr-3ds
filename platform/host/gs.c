@@ -10,6 +10,7 @@
 struct gs_stats gs_stats;
 int gs_trace;
 int gs_draw = 1;
+int gs_fast_uploads = 1;
 void (*gs_poll_hook)(void);
 void gs_stats_reset(void) { memset(&gs_stats, 0, sizeof gs_stats); }
 
@@ -254,10 +255,43 @@ static void trx_pixel(uint32_t v)
     }
 }
 
+/* CT32 uploads (most of the game's: textures go up as 32-bit pages): one word per pixel, the
+ * page/block part of the address computed once per 8-pixel run of a block row. */
+static void trx_ct32(const uint32_t *q, int words)
+{
+    while (words > 0 && trx.y < trx.h) {
+        uint32_t x = trx.x0 + trx.x, y = (trx.y0 + trx.y) & 2047;
+        int run = 8 - (int)(x & 7);
+        if (run > (int)(trx.w - trx.x))
+            run = (int)(trx.w - trx.x);
+        if (run > words)
+            run = words;
+        uint32_t page = (y >> 5) * trx.bw + ((x & 2047) >> 6);
+        uint32_t block = trx.bp + page * 32 + block32[(y >> 3) & 3][((x & 2047) >> 3) & 7];
+        const uint8_t *col = column32[y & 7];
+        uint32_t base = block * 64;
+        for (int i = 0; i < run; i++)
+            vram[(base + col[(x + (uint32_t)i) & 7]) & 0xfffff] = q[i];
+        q += run;
+        words -= run;
+        trx.x += (uint32_t)run;
+        if (trx.x >= trx.w) {
+            trx.x = 0;
+            trx.y++;
+        }
+    }
+    if (trx.y >= trx.h)
+        trx.active = 0;
+}
+
 static void trx_data(const uint32_t *q, int words)
 {
     if (!trx.active)
         return;
+    if (gs_fast_uploads && trx.psm == PSMCT32 && !trx.acc_bits) {
+        trx_ct32(q, words);
+        return;
+    }
     int bpp = psm_bits(trx.psm);
     for (int i = 0; i < words; i++) {
         trx.acc |= (uint64_t)q[i] << trx.acc_bits;

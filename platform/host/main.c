@@ -747,7 +747,7 @@ int main(int argc, char **argv)
     consoleInit(GFX_BOTTOM, &bottom);
     printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
-           "hold L at launch: AI test duel\n\n");
+           "hold at launch: L=AI duel, R=GPU bench\n\n");
     log_file = fopen(DOTR_LOG, "w");
     console_out = devoptab_list[STD_OUT];
     console_err = devoptab_list[STD_ERR];
@@ -767,6 +767,24 @@ int main(int argc, char **argv)
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
     /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
     hidScanInput();
+    if (hidKeysHeld() & KEY_R) {
+        /* GPU benchmark: needs the PS2 address space (for the GS upload path) and the GS. */
+        void dotr_bench3ds(void);
+        dotr_segmem_init();
+        gs_init();
+        dotr_bench3ds();
+        printf("\n[host] benchmark done. Press START to quit.\n");
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_START)
+                break;
+            gspWaitForVBlank();
+        }
+        if (log_file)
+            fclose(log_file);
+        gfxExit();
+        return 0;
+    }
     int duel_test = (hidKeysHeld() & KEY_L) != 0;
     char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
                          (char *)"0", NULL};

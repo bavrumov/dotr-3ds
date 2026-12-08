@@ -23,6 +23,9 @@ int gs_display_drawn(uint32_t *rgba, int dw, int dh);
 /* 0: keep transfers, CLUT loads and register state but skip rasterizing (frames not shown). */
 extern int gs_draw;
 
+/* 1: CT32 uploads take the fast path (the generic one stays for checking). */
+extern int gs_fast_uploads;
+
 /* Called every few primitives while drawing (3DS: sample the buttons during long frames). */
 extern void (*gs_poll_hook)(void);
 
