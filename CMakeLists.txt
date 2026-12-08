@@ -140,7 +140,7 @@ WASM_RT_SRC := ${DOTR_WASM_RT_SRC}
 ")
 
 add_executable(dotr-headless
-    platform/host/main.c platform/host/iso.c platform/host/segmem.c
+    platform/host/main.c platform/host/iso.c platform/host/segmem.c platform/host/gs.c
     ${_w2c_c}
     ${DOTR_WASM_RT_SRC}/wasm-rt-impl.c)
 target_include_directories(dotr-headless PRIVATE ${_w2c_dir} ${DOTR_WASM_RT_INCLUDE} ${DOTR_WASM_RT_SRC}

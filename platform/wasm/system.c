@@ -47,6 +47,7 @@ void dotr_platform_frame(void)
             if (handlers[i].handler && !handlers[i].dmac && handlers[i].cause == cause)
                 handlers[i].handler(cause);
     dotr_io_frame();
+    dotr_gfx_poll();
 }
 
 /* ---- threads and semaphores (the movie and sound helpers) ---- */
@@ -97,7 +98,6 @@ int func_00186120(int channel)                                 /* sceDmaGetChan:
                                  0x1000c000, 0x1000c400, 0x1000c800, 0x1000d000, 0x1000d400};
     return channel >= 0 && channel < 10 ? base[channel] : 0;
 }
-int func_00185578(int mode, int timeout) { (void)mode; (void)timeout; return 0; } /* sceGsSyncPath: idle */
 
 /* ---- pad (engine.md SzPad_*): a connected digital pad; the host says which buttons are held ---- */
 int func_00192bb8(int port, int slot) { (void)port; (void)slot; return 6; }  /* scePadGetState: stable */

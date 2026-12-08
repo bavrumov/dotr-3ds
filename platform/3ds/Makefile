@@ -41,7 +41,7 @@ LDFLAGS := $(ARCH) -specs=3dsx.specs -g -Wl,--gc-sections -L$(CTRULIB)/lib
 
 GAME_C := $(sort $(wildcard $(W2C)/game_*.c))
 OBJS := $(patsubst $(W2C)/%.c,$(OUT)/%.o,$(GAME_C)) \
-	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/wasm-rt-impl.o
+	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/gs.o $(OUT)/wasm-rt-impl.o
 
 # Homebrew Launcher icon: icon/local.png if present (gitignored; make it with tools/make-icon.sh
 # from your own image), otherwise the original placeholder icon/default.png.

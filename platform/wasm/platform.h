@@ -30,6 +30,10 @@ DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);
  * 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2, 0x0010 triangle, 0x0020 circle, 0x0040 cross,
  * 0x0080 square. */
 DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
+/* A DMA transfer from memory on the channel whose registers start at chan (0x10009000 VIF1,
+ * 0x1000a000 GIF): qwc quadwords at addr, or with qwc 0 a source chain whose first tag is at addr.
+ * The host walks it and draws what reaches the GS. */
+DOTR_IMPORT(host_dma) void host_dma(uint32_t chan, uint32_t addr, uint32_t qwc);
 
 /* ---- logging ---- */
 void dotr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -40,6 +44,7 @@ extern int dotr_verbose; /* 0 quiet, 1 platform events, 2 every stub hit */
 void dotr_platform_frame(void); /* once per frame: vertical-sync interrupts and callbacks */
 void dotr_overlay_call(uint32_t address);
 void dotr_heap_init(void);
+void dotr_gfx_poll(void); /* gfx.c: hand a pending D1_CHCR kick to the host */
 
 /* Function pointers in wasm are table indices; the host places every function with a known PS2
  * address at the table index equal to that address, so both kinds of value can be called. */

@@ -5,6 +5,7 @@
  * calls through code addresses stored in the game's data), serves the disc from the ISO image,
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
+#include "gs.h"
 #include "iso.h"
 #include "segmem.h"
 #include "wasm-rt.h"
@@ -192,12 +193,71 @@ u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
     return b;
 }
 
+/* ---- graphics (gs.c): DMA kicks, and frame dumps for checking the renderer ----
+ * --dump DIR writes the displayed frame as DIR/frame_NNNNN.ppm for the frames in --dump-frames
+ * (a list "F,F,..." or "every:N"), with a [gs] line of that frame's counters. */
+static const char *dump_dir;
+static int dump_every;
+#define DUMP_MAX 64
+static int dump_list[DUMP_MAX], dump_count;
+static uint32_t dump_px[640 * 512];
+static int trace_frame = -1; /* --gs-trace F: print frame F's primitives */
+
+void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
+{
+    (void)env;
+    gs_dma(chan, addr, qwc);
+}
+
+static int dump_wanted(int f)
+{
+    if (!dump_dir)
+        return 0;
+    if (dump_every)
+        return f % dump_every == 0;
+    for (int i = 0; i < dump_count; i++)
+        if (dump_list[i] == f)
+            return 1;
+    return 0;
+}
+
+static void dump_frame(int f)
+{
+    const struct gs_stats *s = &gs_stats;
+    printf("[gs] frame %d: kicks %u tags %u direct %u qw, image %u qw, unpack %u mscal %u mpg %u, "
+           "giftags %u, prims pt %u ln %u tri %u/%u/%u spr %u, px %u, clut %u, fail z %u a %u da %u\n",
+           f, s->kicks, s->tags, s->direct_qw, s->image_qw, s->unpacks, s->mscal, s->mpg, s->giftags,
+           s->prims[0], s->prims[1] + s->prims[2], s->prims[3], s->prims[4], s->prims[5], s->prims[6],
+           s->pixels, s->clut_loads, s->zfail, s->afail, s->datefail);
+    gs_debug();
+    int w, h;
+    if (!gs_display(dump_px, &w, &h)) {
+        printf("[gs] frame %d: no display buffer yet\n", f);
+        return;
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/frame_%05d.ppm", dump_dir, f);
+    FILE *out = fopen(path, "wb");
+    if (!out)
+        return;
+    fprintf(out, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint8_t px[3] = {(uint8_t)dump_px[i], (uint8_t)(dump_px[i] >> 8), (uint8_t)(dump_px[i] >> 16)};
+        fwrite(px, 1, 3, out);
+    }
+    fclose(out);
+}
+
 /* ---- imports: env ---- */
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
     u64 now = host_us();
     int f = (int)frame;
+    if (f >= 0 && dump_wanted(f))
+        dump_frame(f);
+    gs_stats_reset();
+    gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
     if (f >= 0 && f < FRAME_MAX) {
         frame_us[f] = (u32)(now - frame_last);
         frame_mode[f] = (u8)mode;
@@ -456,6 +516,8 @@ static void usage(void)
          "  --boot           run the real game flow (start-up, title, menus) instead of a duel\n"
          "  --input SPEC     scripted pad 0 input: F:MASK[/HOLD],... (hex mask, see platform.h)\n"
          "  --seed N         random seed (default 1)\n"
+         "  --dump DIR       write displayed frames to DIR/frame_NNNNN.ppm (see --dump-frames)\n"
+         "  --dump-frames L  frames to dump: F,F,... or every:N (default every:60)\n"
          "  -v / -vv         log platform events / every stub call");
 }
 
@@ -508,6 +570,16 @@ static int run(int argc, char **argv)
         else if (!strcmp(a, "--input") && v) {
             if (!parse_input(argv[++i])) die("bad --input");
         }
+        else if (!strcmp(a, "--dump") && v) dump_dir = argv[++i];
+        else if (!strcmp(a, "--gs-trace") && v) trace_frame = atoi(argv[++i]);
+        else if (!strcmp(a, "--dump-frames") && v) {
+            const char *l = argv[++i];
+            if (!strncmp(l, "every:", 6))
+                dump_every = atoi(l + 6);
+            else
+                for (char *e; *l && dump_count < DUMP_MAX; l = *e ? e + 1 : e)
+                    dump_list[dump_count++] = (int)strtol(l, &e, 10);
+        }
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
@@ -516,6 +588,8 @@ static int run(int argc, char **argv)
     }
     if (frames < 0)
         frames = boot ? 3600 : 200000;
+    if (dump_dir && !dump_every && !dump_count)
+        dump_every = 60;
     pace_60 = boot;
     if (!iso && !(iso = find_iso(DOTR_DEFAULT_ISO_DIR)))
         die("no disc image: pass --iso PATH");
@@ -523,6 +597,7 @@ static int run(int argc, char **argv)
         die("cannot open the disc image as ISO9660");
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
+    gs_init();
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
