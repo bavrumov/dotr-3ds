@@ -23,8 +23,13 @@ DOTR_IMPORT(host_disc_find) int host_disc_find(const char *path, uint32_t *secto
 DOTR_IMPORT(host_disc_read) int host_disc_read(uint32_t sector, uint32_t offset, void *dst, uint32_t length);
 DOTR_IMPORT(host_exit) void host_exit(int code);
 /* Marks the end of a game frame (frame -1 marks the start of the first one); the host times the
- * frames and reports the distribution at exit. */
-DOTR_IMPORT(host_frame) void host_frame(int frame, int mode);
+ * frames and reports the distribution at exit. Returns non-zero when the user asked to stop. */
+DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);
+/* Buttons held on pad port, active high, in the game's layout: (pad byte 2 << 8) | pad byte 3, i.e.
+ * 0x0800 START, 0x1000 up, 0x2000 right, 0x4000 down, 0x8000 left, 0x0100 SELECT,
+ * 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2, 0x0010 triangle, 0x0020 circle, 0x0040 cross,
+ * 0x0080 square. */
+DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
 
 /* ---- logging ---- */
 void dotr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

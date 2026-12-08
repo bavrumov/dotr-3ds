@@ -1,0 +1,21 @@
+# Controls (3DS build)
+
+Also shown on the 3DS bottom screen. The mapping lives in `pad_from_3ds` in `platform/host/main.c`.
+
+| 3DS | PS2 | Notes |
+|---|---|---|
+| A | Cross | Confirm (the USA build confirms with cross) |
+| B | Circle | |
+| X | Triangle | |
+| Y | Square | |
+| L / R | L1 / R1 | |
+| ZL / ZR | L2 / R2 | New 3DS only |
+| D-pad or Circle Pad | D-pad | |
+| START | START | |
+| SELECT | SELECT | |
+| L + R + START | — | Quit |
+| Hold L at launch | — | Run the AI-vs-AI test duel instead of the game |
+
+On macOS, `dotr-headless --boot --input "F:MASK[/HOLD],..."` scripts pad 0. MASK is hex, active
+high: 0x0800 START, 0x0100 SELECT, 0x1000 up, 0x2000 right, 0x4000 down, 0x8000 left, 0x0040 cross,
+0x0020 circle, 0x0010 triangle, 0x0080 square, 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2.

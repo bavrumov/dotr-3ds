@@ -6,3 +6,4 @@ out/
 .tooling/
 .DS_Store
 __pycache__/
+platform/3ds/icon/local.png

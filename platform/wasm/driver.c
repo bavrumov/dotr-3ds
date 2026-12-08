@@ -106,14 +106,11 @@ static void frame(void)
     SzPad_Act();
 }
 
-/* Returns 0 when a duel finished with a winner, 1 on time-out, 2 if start-up failed. */
-DOTR_EXPORT(dotr_run)
-int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, int max_frames, int verbose)
+/* main()'s start-up: memory manager, environment, Main_Init. Returns 0 if Main_Init failed. */
+static int game_start(int verbose)
 {
     dotr_verbose = verbose;
     dotr_heap_init();
-
-    /* main(): memory manager and the environment, then Main_Init. */
     SzMem_Init();
     func_0019b0f8(data_002b8f00, data_002b8f05, 1);
     func_0019b0f8(data_002b8f07, data_002b8f05, 1);
@@ -122,23 +119,100 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
     func_0019b0f8(data_002b8f1f, data_002b8f18, 1);
     func_0019b0f8(data_002b8f27, data_002b8f18, 1);
     func_0019b0f8(data_002b8f2c, data_002b8f32, 1);
-    if (verbose >= 3) { /* self-test of the string path the file layer uses */
-        extern char *func_00197548(const char *);
-        extern int func_0019b648(char *, const char *, ...);
-        extern int SzMem_StrDup(const char *);
-        char buf[128];
-        const char *home = func_00197548("HOME");
-        const char *fmt = (const char *)0x2cf9f5; /* "%s/Merge/Monster.Mrg" */
-        func_0019b648(buf, fmt, home);
-        dotr_log("[selftest] HOME=%s fmt=%s -> '%s' dup '%s'\n", home ? home : "(null)", fmt, buf,
-                 (char *)SzMem_StrDup(buf));
-    }
     dotr_log("[driver] Main_Init\n");
     if (!Main_Init()) {
         dotr_log("[driver] Main_Init failed\n");
-        return 2;
+        return 0;
     }
     dotr_log("[driver] Main_Init done; mode %d\n", SzGame_GetMode(0));
+    return 1;
+}
+
+static const char *mode_name(int m)
+{
+    switch (m) {
+    case -2: return "changing";
+    case -1: return "none";
+    case 0: case 1: return "duel";
+    case 5: case 19: return "battle";
+    case 6: return "build deck";
+    case 7: return "3D view";
+    case 8: return "trade";
+    case 9: return "custom duel";
+    case 10: return "title";
+    case 11: return "campaign";
+    case 12: return "event";
+    case 13: return "map edit";
+    case 14: return "faces";
+    case 15: return "slot";
+    case 17: return "adjust";
+    case 36: return "memory card check";
+    default: return "?";
+    }
+}
+
+/* The real game flow: main() and Main_Loop, with the pads the host provides. Runs max_frames
+ * frames (0: forever). Returns 0 when the user stops it, 1 when max_frames ran out, 2 if start-up
+ * failed. */
+DOTR_EXPORT(dotr_boot)
+int dotr_boot(int max_frames, int verbose)
+{
+    if (!game_start(verbose))
+        return 2;
+    int last_mode = -99, last_top = -99, last_event = -1, last_msg = -1;
+    int duel_turn = -1, duel_lp0 = -1, duel_lp1 = -1, duel_phase = -1;
+    host_frame(-1, SzGame_GetMode(0));
+    for (int f = 0; max_frames == 0 || f < max_frames; f++) {
+        frame();
+        int mode = SzGame_GetMode(0), top = SzGame_GetMode(1);
+        int stop = host_frame(f, mode);
+        if (mode != last_mode || top != last_top) {
+            dotr_log("[frame %5d] mode %d (%s), top %d\n", f, mode, mode_name(mode), top);
+            last_mode = mode;
+            last_top = top;
+        }
+        if (mode == 1) { /* a duel: turns, LP, and the phase each time it changes (-v) */
+            int phase = PHASE, turn = TURN_SIDE;
+            int lp0 = SzDuel_GetLP(0) & 0xffff, lp1 = SzDuel_GetLP(1) & 0xffff;
+            if (phase >= 19 && turn != duel_turn) {
+                dotr_log("[frame %5d] turn: side %d; LP %d / %d\n", f, turn, lp0, lp1);
+                duel_turn = turn;
+            }
+            if (lp0 != duel_lp0 || lp1 != duel_lp1) {
+                dotr_log("[frame %5d] LP %d / %d\n", f, lp0, lp1);
+                duel_lp0 = lp0;
+                duel_lp1 = lp1;
+            }
+            if (phase != duel_phase) {
+                if (verbose)
+                    dotr_log("[frame %5d] phase %d (%s)\n", f, phase, phase_name(phase));
+                duel_phase = phase;
+            }
+        }
+        if (top == 11) { /* campaign.md: event number (camp state 0x299e10 +0xc2), message number */
+            int event = *(volatile unsigned short *)0x299ed2, msg = *(volatile unsigned short *)0x1ed5378;
+            if (event != last_event || msg != last_msg) {
+                dotr_log("[frame %5d] camp event %d, message %d\n", f, event, msg);
+                last_event = event;
+                last_msg = msg;
+            }
+        }
+        if (stop) {
+            dotr_log("[driver] stopped by the user at frame %d in mode %d (%s)\n", f, last_mode,
+                     mode_name(last_mode));
+            return 0;
+        }
+    }
+    dotr_log("[driver] stopped after %d frames in mode %d (%s)\n", max_frames, last_mode, mode_name(last_mode));
+    return 1;
+}
+
+/* Returns 0 when a duel finished with a winner, 1 on time-out, 2 if start-up failed. */
+DOTR_EXPORT(dotr_run)
+int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, int max_frames, int verbose)
+{
+    if (!game_start(verbose))
+        return 2;
 
     /* As Taku_Camp_Go_Rensyu_Duel: menu numbers 1 (duel), 2 (side), 3 and 4 (controllers),
      * the two constant decks, then switch to the duel mode. */

@@ -6,6 +6,10 @@ source is a comparison unit (it has `unit_sources`) is built from those unit sou
 the unit only #includes them. Assembly functions (match_kind "asm") are skipped: the port provides C
 for them. Prints one repo-relative path per line, or with --symbols, `name address` for every function
 and every external symbol the functions reference.
+
+An optional overrides file (platform/overrides.txt: one function name per line, # comments) names
+decomp functions the platform layer implements instead; their sources are left out. Each must be
+the only function in its source, so nothing else is lost with it.
 """
 import json
 import sys
@@ -16,13 +20,39 @@ def load(decomp: Path):
     return json.loads((decomp / "config/ntsc-u/function-builds.json").read_text())
 
 
-def sources(decomp: Path):
+def read_overrides(path):
+    if not path:
+        return set()
+    names = set()
+    for line in Path(path).read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            names.add(line)
+    return names
+
+
+def sources(decomp: Path, overrides=frozenset()):
     out = []
     seen = set()
-    for f in load(decomp)["functions"]:
+    funcs = load(decomp)["functions"]
+    skip = set()
+    for name in overrides:
+        f = next((f for f in funcs if f["name"] == name), None)
+        if f is None:
+            sys.exit(f"overrides: no decomp function named {name}")
+        srcs = f.get("unit_sources") or [f["source"]]
+        for src in srcs:
+            others = [g["name"] for g in funcs if g["name"] != name
+                      and src in (g.get("unit_sources") or [g["source"]])]
+            if others:
+                sys.exit(f"overrides: {name}'s source {src} also holds {', '.join(others[:5])}")
+            skip.add(src)
+    for f in funcs:
         if f.get("match_kind") == "asm":
             continue
         for s in f.get("unit_sources") or [f["source"]]:
+            if s in skip:
+                continue
             if s not in seen:
                 seen.add(s)
                 out.append(s)
@@ -47,4 +77,4 @@ if __name__ == "__main__":
         for name, (addr, kind) in sorted(symbols(decomp).items(), key=lambda x: (x[1][0], x[0])):
             print(f"{name} 0x{addr:08x} {kind}")
     else:
-        print("\n".join(sources(decomp)))
+        print("\n".join(sources(decomp, read_overrides(sys.argv[2] if len(sys.argv) > 2 else None))))

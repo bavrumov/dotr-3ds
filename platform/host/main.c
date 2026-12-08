@@ -119,8 +119,81 @@ static void frame_report(void)
         }
 }
 
+/* ---- pad input (host_pad) ----
+ * macOS: a script, --input "F:MASK[/HOLD],...": from frame F hold the buttons MASK (hex, the
+ * host_pad layout in platform/wasm/platform.h) for HOLD frames (default 4). 3DS: the real buttons.
+ * Port 1 never has buttons held. */
+#define INPUT_MAX 256
+static struct { int frame, hold; u32 mask; } input_script[INPUT_MAX];
+static int input_count;
+static int cur_frame; /* the frame being run (host_frame(f) ends frame f) */
+static int pace_60; /* 3DS boot mode: hold each frame to 1/60 s so a person can press buttons */
+
+static int parse_input(const char *spec)
+{
+    while (*spec && input_count < INPUT_MAX) {
+        char *end;
+        int f = (int)strtol(spec, &end, 10);
+        if (*end != ':')
+            return 0;
+        u32 mask = (u32)strtoul(end + 1, &end, 16);
+        int hold = 4;
+        if (*end == '/')
+            hold = (int)strtol(end + 1, &end, 10);
+        input_script[input_count].frame = f;
+        input_script[input_count].mask = mask;
+        input_script[input_count].hold = hold;
+        input_count++;
+        if (*end == ',')
+            end++;
+        else if (*end)
+            return 0;
+        spec = end;
+    }
+    return 1;
+}
+
+#ifdef __3DS__
+static u32 pad_3ds;
+static u32 pad_from_3ds(u32 k)
+{
+    u32 b = 0;
+    if (k & (KEY_DUP | KEY_CPAD_UP)) b |= 0x1000;
+    if (k & (KEY_DRIGHT | KEY_CPAD_RIGHT)) b |= 0x2000;
+    if (k & (KEY_DDOWN | KEY_CPAD_DOWN)) b |= 0x4000;
+    if (k & (KEY_DLEFT | KEY_CPAD_LEFT)) b |= 0x8000;
+    if (k & KEY_START) b |= 0x0800;
+    if (k & KEY_SELECT) b |= 0x0100;
+    /* A = cross (the USA build confirms with cross), B = circle, X = triangle, Y = square */
+    if (k & KEY_A) b |= 0x0040;
+    if (k & KEY_B) b |= 0x0020;
+    if (k & KEY_X) b |= 0x0010;
+    if (k & KEY_Y) b |= 0x0080;
+    if (k & KEY_L) b |= 0x0004;
+    if (k & KEY_R) b |= 0x0008;
+    if (k & KEY_ZL) b |= 0x0001; /* New 3DS only */
+    if (k & KEY_ZR) b |= 0x0002;
+    return b;
+}
+#endif
+
+u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
+{
+    (void)env;
+    if (port != 0)
+        return 0;
+    u32 b = 0;
+    for (int i = 0; i < input_count; i++)
+        if (cur_frame >= input_script[i].frame && cur_frame < input_script[i].frame + input_script[i].hold)
+            b |= input_script[i].mask;
+#ifdef __3DS__
+    b |= pad_3ds;
+#endif
+    return b;
+}
+
 /* ---- imports: env ---- */
-void w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
+u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
     u64 now = host_us();
@@ -134,7 +207,23 @@ void w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
             frame_count = f + 1;
     }
     io_us = io_bytes = 0;
-    frame_last = host_us(); /* leave the driver's own logging between frames out */
+    cur_frame = f + 1;
+#ifdef __3DS__
+    if (pace_60) {
+        u64 target = frame_last + FRAME_BUDGET_US;
+        u64 t = host_us();
+        if (t < target)
+            svcSleepThread((s64)(target - t) * 1000);
+    }
+    hidScanInput();
+    u32 keys = hidKeysHeld();
+    pad_3ds = pad_from_3ds(keys);
+    int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
+#else
+    int stop = 0;
+#endif
+    frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
+    return (u32)stop;
 }
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
 {
@@ -363,7 +452,9 @@ static void usage(void)
          "  --duel N         duel number, menu number 1 (default 0)\n"
          "  --ai0 N --ai1 N  controller of side 0 / 1: 1-21 named opponents, 22 generic AI (default 22, 22)\n"
          "  --deck0 N --deck1 N  constant deck 0-50 for each side (default 27, 28)\n"
-         "  --frames N       give up after N frames (default 200000)\n"
+         "  --frames N       give up after N frames (default 200000; boot: 3600, 0 = forever)\n"
+         "  --boot           run the real game flow (start-up, title, menus) instead of a duel\n"
+         "  --input SPEC     scripted pad 0 input: F:MASK[/HOLD],... (hex mask, see platform.h)\n"
          "  --seed N         random seed (default 1)\n"
          "  -v / -vv         log platform events / every stub call");
 }
@@ -383,10 +474,24 @@ static int run_duel(u32 duel, u32 ai0, u32 ai1, u32 deck0, u32 deck1, u32 frames
     return (int)w2c_game_dotr_run(&game, duel, ai0, ai1, deck0, deck1, frames, verbose);
 }
 
+static int run_boot(u32 frames, u32 verbose)
+{
+#ifdef __3DS__
+    wasm_rt_trap_t trap = (wasm_rt_trap_t)setjmp(trap_return);
+#else
+    wasm_rt_trap_t trap = (wasm_rt_trap_t)sigsetjmp(trap_return, 1);
+#endif
+    if (trap != WASM_RT_TRAP_NONE) {
+        fprintf(stderr, "dotr-headless: trap: %s (frame %d)\n", wasm_rt_strerror(trap), cur_frame);
+        return 3;
+    }
+    return (int)w2c_game_dotr_boot(&game, frames, verbose);
+}
+
 static int run(int argc, char **argv)
 {
     const char *elf = DOTR_DEFAULT_ELF, *iso = NULL;
-    int duel = 0, ai0 = 22, ai1 = 22, deck0 = 27, deck1 = 28, frames = 200000, verbose = 0;
+    int duel = 0, ai0 = 22, ai1 = 22, deck0 = 27, deck1 = 28, frames = -1, verbose = 0, boot = 0;
     unsigned seed = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -399,12 +504,19 @@ static int run(int argc, char **argv)
         else if (!strcmp(a, "--deck0") && v) deck0 = atoi(argv[++i]);
         else if (!strcmp(a, "--deck1") && v) deck1 = atoi(argv[++i]);
         else if (!strcmp(a, "--frames") && v) frames = atoi(argv[++i]);
+        else if (!strcmp(a, "--boot")) boot = 1;
+        else if (!strcmp(a, "--input") && v) {
+            if (!parse_input(argv[++i])) die("bad --input");
+        }
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
         else if (!strcmp(a, "-vvv")) verbose = 3;
         else { usage(); return a[0] == '-' && a[1] == 'h' ? 0 : 2; }
     }
+    if (frames < 0)
+        frames = boot ? 3600 : 200000;
+    pace_60 = boot;
     if (!iso && !(iso = find_iso(DOTR_DEFAULT_ISO_DIR)))
         die("no disc image: pass --iso PATH");
     if (!iso_open(iso))
@@ -424,8 +536,9 @@ static int run(int argc, char **argv)
 
     w2c_game_dotr_srand(&game, seed);
     u64 start = host_ms();
-    int result = run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
-                          (u32)verbose);
+    int result = boot ? run_boot((u32)frames, (u32)verbose)
+                      : run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
+                                 (u32)verbose);
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
     w2c_game_dotr_report(&game);
@@ -474,7 +587,28 @@ static ssize_t tee_err_write(struct _reent *r, void *fd, const char *ptr, size_t
 int main(int argc, char **argv)
 {
     gfxInitDefault();
-    consoleInit(GFX_TOP, NULL);
+    /* Bottom screen: a fixed controls card (a second text console; no image, no extra memory
+     * beyond the framebuffer the screen already has). Keep in step with docs/controls.md and
+     * pad_from_3ds. Lines stay under the 40 columns. Then the top console takes over stdout. */
+    static PrintConsole bottom, top;
+    consoleInit(GFX_BOTTOM, &bottom);
+    printf("\x1b[1;1H\x1b[33mDotR 3DS - controls\x1b[0m\n\n"
+           " 3DS            PS2\n"
+           " -------------  -----------------\n"
+           " A              Cross   (confirm)\n"
+           " B              Circle\n"
+           " X              Triangle\n"
+           " Y              Square\n"
+           " L / R          L1 / R1\n"
+           " ZL / ZR        L2 / R2 (New 3DS)\n"
+           " D-pad, Circle  D-pad\n"
+           " START          START\n"
+           " SELECT         SELECT\n\n"
+           " \x1b[33mL+R+START\x1b[0m      quit\n"
+           " \x1b[33mhold L\x1b[0m at launch: AI test duel\n\n"
+           " Nothing is drawn yet: the top\n"
+           " screen shows the game's log.\n");
+    consoleInit(GFX_TOP, &top);
     log_file = fopen(DOTR_LOG, "w");
     console_out = devoptab_list[STD_OUT];
     console_err = devoptab_list[STD_ERR];
@@ -492,7 +626,14 @@ int main(int argc, char **argv)
            new3ds ? "New 3DS" : "Old 3DS", (unsigned long)(envGetHeapSize() / 1024),
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
-    int result = run(argc, argv);
+    /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
+    hidScanInput();
+    int duel_test = (hidKeysHeld() & KEY_L) != 0;
+    char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
+                         (char *)"0", NULL};
+    printf("[host] %s\n", duel_test ? "L held: AI-vs-AI test duel"
+                                     : "booting the game; A = cross, B = circle; L+R+START quits");
+    int result = duel_test ? run(argc, argv) : run(4, boot_argv);
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {
         hidScanInput();

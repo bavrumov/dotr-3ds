@@ -50,10 +50,12 @@ endif()
 # ---- 1. every decomp translation unit and the wasm side of the platform layer -> bitcode ----
 execute_process(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/decomp_sources.py ${DOTR_DECOMP}
+            ${CMAKE_SOURCE_DIR}/platform/overrides.txt
     OUTPUT_VARIABLE _sources OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 string(REPLACE "\n" ";" _sources "${_sources}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    ${DOTR_DECOMP}/config/ntsc-u/function-builds.json ${CMAKE_SOURCE_DIR}/tools/decomp_sources.py)
+    ${DOTR_DECOMP}/config/ntsc-u/function-builds.json ${CMAKE_SOURCE_DIR}/tools/decomp_sources.py
+    ${CMAKE_SOURCE_DIR}/platform/overrides.txt)
 
 set(_wasm_flags --sysroot=${DOTR_WASI_SYSROOT} -std=gnu11 -O2 -fno-strict-aliasing -fwrapv
     -fno-delete-null-pointer-checks -w
@@ -107,7 +109,7 @@ add_custom_command(OUTPUT ${_wasm_dir}/bound.ll ${_wasm_dir}/bind-report.txt
 add_custom_command(OUTPUT ${_wasm_dir}/game.wasm
     COMMAND ${DOTR_CLANG} --target=wasm32-wasip1 -O2 -c ${_wasm_dir}/bound.ll -o ${_wasm_dir}/game.o
     COMMAND ${DOTR_WASM_LD} ${_wasm_dir}/game.o -o ${_wasm_dir}/game.wasm --no-entry
-            --export=dotr_run --export=dotr_report --export=dotr_srand
+            --export=dotr_run --export=dotr_boot --export=dotr_report --export=dotr_srand
             --export=dotr_fnmap --export=dotr_fnmap_count --export-table
             --global-base=134217728 --no-stack-first -z stack-size=${DOTR_WASM_STACK}
             --initial-memory=1879113728 --max-memory=4294967296

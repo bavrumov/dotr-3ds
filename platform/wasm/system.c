@@ -99,21 +99,29 @@ int func_00186120(int channel)                                 /* sceDmaGetChan:
 }
 int func_00185578(int mode, int timeout) { (void)mode; (void)timeout; return 0; } /* sceGsSyncPath: idle */
 
-/* ---- pad (engine.md SzPad_*): a connected digital pad with no button held ---- */
+/* ---- pad (engine.md SzPad_*): a connected digital pad; the host says which buttons are held ---- */
 int func_00192bb8(int port, int slot) { (void)port; (void)slot; return 6; }  /* scePadGetState: stable */
 int func_00192cd0(int port, int slot) { (void)port; (void)slot; return 0; }  /* scePadGetReqState: complete */
 int func_00192b38(int port, int slot, unsigned char *out)                    /* scePadRead */
 {
-    (void)port;
     (void)slot;
+    uint32_t held = host_pad(port);
     memset(out, 0, 32);
     out[1] = 0x41;  /* digital pad, one data word */
-    out[2] = 0xff;  /* buttons are active low: none held */
-    out[3] = 0xff;
+    out[2] = (unsigned char)~(held >> 8); /* buttons are active low */
+    out[3] = (unsigned char)~held;
     out[4] = out[5] = out[6] = out[7] = 0x80;
     return 32;
 }
-int func_00192f98(int port, int slot, int term, int offs) { (void)port; (void)slot; (void)term; (void)offs; return 0; } /* scePadInfoMode */
+/* scePadInfoMode: a digital pad (current id 4, no extended id) with no mode table, so SzPad_Status
+ * goes straight to its ready phase and SzPad_VSync reads it. An id of 0 kept it in phase 0. */
+int func_00192f98(int port, int slot, int term, int offs)
+{
+    (void)port;
+    (void)slot;
+    (void)offs;
+    return term == 1 ? 4 : 0; /* 1 PAD_MODECURID, 2 PAD_MODECUREXID, 4 PAD_MODETABLE */
+}
 int func_001930d0(int port, int slot, int offs, int lock) { (void)port; (void)slot; (void)offs; (void)lock; return 1; } /* scePadSetMainMode */
 int func_00193488(int port, int slot) { (void)port; (void)slot; return 0; }   /* scePadInfoPressMode */
 int func_001934e8(int port, int slot) { (void)port; (void)slot; return 0; }   /* scePadEnterPressMode */
@@ -138,4 +146,19 @@ int func_00194248(int mode, int *command, int *result)                        /*
     if (command) *command = mc_cmd;
     if (result) *result = mc_last;
     return 1;
+}
+
+/* ---- movies: skipped until roadmap item 8 (offline transcode). The demultiplexer readMpeg feeds
+ * (sceMpegDemuxPss) marks the decoder finished (videoDecGetState reads +0xa8; 3 = finished) and
+ * takes all the data, so readMpeg leaves its loop after the first read and the caller goes on. ---- */
+int func_0018dee8(void *decoder, void *data, int size, void *readbuf, int bufsize)
+{
+    (void)data;
+    (void)readbuf;
+    (void)bufsize;
+    static int logged;
+    if (!logged++)
+        dotr_log("[sys] movie skipped (no decoder yet)\n");
+    *(volatile int *)((char *)decoder + 0xa8) = 3;
+    return size;
 }
