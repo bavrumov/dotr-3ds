@@ -357,6 +357,11 @@ static int run(int argc, char **argv)
  * default). */
 u32 __stacksize__ = 0x100000;
 
+/* libctru splits the free app memory evenly between the heap and the linear (GPU) heap when both
+ * sizes are 0. On an Old 3DS that leaves under 30 MB for malloc, and the PS2 RAM region alone is
+ * 32 MB. The text console only needs linear memory for its framebuffers (about 1.5 MB). */
+u32 __ctru_linear_heap_size = 4u << 20;
+
 /* 3DS: the log goes to the top screen; the game files come from the SD card (DOTR_DEFAULT_ELF and
  * the .iso in DOTR_DEFAULT_ISO_DIR, sdmc:/3ds/dotr/ unless the build says otherwise). */
 /* Everything written to stdout/stderr also goes to DOTR_LOG on the SD card, so a run can be read
@@ -398,6 +403,12 @@ int main(int argc, char **argv)
     devoptab_list[STD_ERR] = &tee_err;
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[host] log: %s\n", log_file ? DOTR_LOG : "(could not open the log file)");
+    bool new3ds = false;
+    APT_CheckNew3DS(&new3ds);
+    printf("[host] %s, heap %lu KB, linear heap %lu KB, app memory %lu KB\n",
+           new3ds ? "New 3DS" : "Old 3DS", (unsigned long)(envGetHeapSize() / 1024),
+           (unsigned long)(envGetLinearHeapSize() / 1024),
+           (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
     int result = run(argc, argv);
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {
