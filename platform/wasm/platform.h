@@ -22,6 +22,9 @@ DOTR_IMPORT(host_disc_find) int host_disc_find(const char *path, uint32_t *secto
 /* Copies length bytes from disc byte position sector * 2048 + offset to dst; returns bytes read. */
 DOTR_IMPORT(host_disc_read) int host_disc_read(uint32_t sector, uint32_t offset, void *dst, uint32_t length);
 DOTR_IMPORT(host_exit) void host_exit(int code);
+/* Marks the end of a game frame (frame -1 marks the start of the first one); the host times the
+ * frames and reports the distribution at exit. */
+DOTR_IMPORT(host_frame) void host_frame(int frame, int mode);
 
 /* ---- logging ---- */
 void dotr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

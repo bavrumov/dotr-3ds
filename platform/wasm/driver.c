@@ -154,9 +154,11 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
 
     int last_phase = -1, last_turn = -1, last_mode = -99, turns = 0, entered = 0, phase_since = 0;
     int last_lp[2] = {-1, -1};
+    host_frame(-1, SzGame_GetMode(0));
     for (int f = 0; f < max_frames; f++) {
         frame();
         int mode = SzGame_GetMode(0);
+        host_frame(f, mode);
         if (verbose >= 3 && f % 500 == 100) { /* text items: entries per group, and (3, 6) */
             const struct { int source, file; short bits, id; } *item = (const void *)0x3229a0;
             int per[10] = {0};
@@ -166,40 +168,40 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
             const int *e = (const int *)SzText_GetItem(3, 6);
             for (int i = 0; i < 1024; i++)
                 if ((unsigned)item[i].source - 0x912000u < 0x11e800u)
-                    dotr_log("[frame %6d]   item %d: source 0x%08x file 0x%08x bits 0x%04x id %d\n", f, i,
+                    dotr_log("[frame %5d]   item %d: source 0x%08x file 0x%08x bits 0x%04x id %d\n", f, i,
                              (unsigned)item[i].source, (unsigned)item[i].file, (unsigned short)item[i].bits,
                              item[i].id);
             const unsigned *t = (const unsigned *)0x912000;
-            dotr_log("[frame %6d]   TEXSYS @0x912000: %08x %08x %08x %08x  next @+0x%x: %08x %08x %08x\n", f,
+            dotr_log("[frame %5d]   TEXSYS @0x912000: %08x %08x %08x %08x  next @+0x%x: %08x %08x %08x\n", f,
                      t[0], t[1], t[2], t[3], t[2], t[t[2] / 4], t[t[2] / 4 + 1], t[t[2] / 4 + 2]);
             for (int k = 0; k < 6; k++) {
                 const int *z = (const int *)SzText_GetItem(0, k);
                 if (z)
-                    dotr_log("[frame %6d]   text (0,%d) source 0x%08x\n", f, k, (unsigned)z[0]);
+                    dotr_log("[frame %5d]   text (0,%d) source 0x%08x\n", f, k, (unsigned)z[0]);
             }
-            dotr_log("[frame %6d] text items per group %d %d %d %d %d %d %d %d %d %d; (3,6) %s 0x%08x\n",
+            dotr_log("[frame %5d] text items per group %d %d %d %d %d %d %d %d %d %d; (3,6) %s 0x%08x\n",
                      f, per[0], per[1], per[2], per[3], per[4], per[5], per[6], per[7], per[8], per[9],
                      e ? "present" : "absent", e ? (unsigned)e[0] : 0u);
         }
         if (verbose && mode == 1 && f - phase_since > 300 && f % 500 == 0) {
             const unsigned char *d = (const unsigned char *)0x317490;
             const unsigned *w = (const unsigned *)(d + 0xc64);
-            dotr_log("[frame %6d] duel gates: c64 %08x c68 %08x c6c %08x c70 %08x c74 %08x c78 %08x"
+            dotr_log("[frame %5d] duel gates: c64 %08x c68 %08x c6c %08x c70 %08x c74 %08x c78 %08x"
                      " flags d65 %02x d66 %02x d67 %02x\n", f, w[0], w[1], w[2], w[3], w[4], w[5],
                      d[0xd65], d[0xd66], d[0xd67]);
             {
                 int side = d[0xd55], id = d[0xd56];
-                dotr_log("[frame %6d] acting unit %d/%d: rate C %d/%d M %d/%d\n", f, side, id,
+                dotr_log("[frame %5d] acting unit %d/%d: rate C %d/%d M %d/%d\n", f, side, id,
                          SzDuel_GetUnitCtlRateC(side, id), SzDuel_GetUnitCtlGoalC(side, id),
                          SzDuel_GetUnitCtlRateM(side, id), SzDuel_GetUnitCtlGoalM(side, id));
                 const unsigned char *u = (const unsigned char *)SzDuel_GetUnit(side, id);
                 if (u)
-                    dotr_log("[frame %6d]   unit slot %d model %d (standby %d, waiting %d, type %d)"
+                    dotr_log("[frame %5d]   unit slot %d model %d (standby %d, waiting %d, type %d)"
                              " pairs 0x%02x status 0x%02x modelflags 0x%02x\n", f, u[0x45], u[0x46],
                              SzModel_IsModelStandby(u[0x46]), SzModel_IsModelReady(u[0x46]),
                              SzModel_GetModelType(u[0x46]), u[0x56], u[0x57], u[0x58]);
             }
-            dotr_log("[frame %6d]   option 3D battle %d, d38 %d, d54 %d\n", f, SzData_GetOption(0, 1), d[0xd38],
+            dotr_log("[frame %5d]   option 3D battle %d, d38 %d, d54 %d\n", f, SzData_GetOption(0, 1), d[0xd38],
                      d[0xd54]);
             int ready = 0, standby = 0, typed = 0;
             for (int i = 0; i < 84; i++) {
@@ -207,14 +209,14 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
                 standby += SzModel_IsModelStandby(i) != 0;
                 typed += SzModel_GetModelType(i) > 0;
             }
-            dotr_log("[frame %6d] models: %d typed, %d waiting to load, %d standby\n", f, typed, ready, standby);
+            dotr_log("[frame %5d] models: %d typed, %d waiting to load, %d standby\n", f, typed, ready, standby);
             for (int i = 0; i < 84; i++)
                 if (SzModel_IsModelReady(i))
-                    dotr_log("[frame %6d]   model %d type %d waiting\n", f, i, SzModel_GetModelType(i));
+                    dotr_log("[frame %5d]   model %d type %d waiting\n", f, i, SzModel_GetModelType(i));
         }
         if (verbose && (mode < 0 || (mode == 1 && f - phase_since > 300)) && f % 500 == 0) {
             const unsigned char *g = (const unsigned char *)0x317250, *fl = (const unsigned char *)0x31c050;
-            dotr_log("[frame %6d] menu wait: stage byte 0x%02x target %d fade0 %d/%d bits 0x%02x"
+            dotr_log("[frame %5d] menu wait: stage byte 0x%02x target %d fade0 %d/%d bits 0x%02x"
                      " fade1 %d/%d bits 0x%02x file busy %d mc kind %d state %d fade0 rest %d phase %d"
                      " last busy %d enabled %d window tex 6 0x%x effect use %d %d %d\n", f, g[0x22c],
                      (signed char)g[0x220], fl[5], fl[6], fl[7], fl[12 + 5], fl[12 + 6], fl[12 + 7],
@@ -224,31 +226,31 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
                      SzEffect_IsUse2(1, -1), SzEffect_IsUse2(2, -1));
         }
         if (mode != last_mode) {
-            dotr_log("[frame %6d] game mode %d\n", f, mode);
+            dotr_log("[frame %5d] game mode %d\n", f, mode);
             last_mode = mode;
         }
         if (mode != 1)
             continue;
         if (!entered) {
             entered = 1;
-            dotr_log("[frame %6d] duel started: controllers %d vs %d\n", f, SzDuel_GetPlayer(0),
+            dotr_log("[frame %5d] duel started: controllers %d vs %d\n", f, SzDuel_GetPlayer(0),
                      SzDuel_GetPlayer(1));
         }
         int phase = PHASE, turn = TURN_SIDE;
         int lp0 = SzDuel_GetLP(0) & 0xffff, lp1 = SzDuel_GetLP(1) & 0xffff;
         if (phase >= 19 && turn != last_turn) {
             turns++;
-            dotr_log("[frame %6d] === turn %d: side %d === LP %d / %d\n", f, turns, turn, lp0, lp1);
+            dotr_log("[frame %5d] turn %d, side %d; LP %d / %d\n", f, turns, turn, lp0, lp1);
             last_turn = turn;
         }
         if (phase != last_phase) {
             if (verbose)
-                dotr_log("[frame %6d] phase %d (%s)\n", f, phase, phase_name(phase));
+                dotr_log("[frame %5d] phase %d (%s)\n", f, phase, phase_name(phase));
             last_phase = phase;
             phase_since = f;
         }
         if (lp0 != last_lp[0] || lp1 != last_lp[1]) {
-            dotr_log("[frame %6d] LP %d / %d\n", f, lp0, lp1);
+            dotr_log("[frame %5d] LP %d / %d\n", f, lp0, lp1);
             last_lp[0] = lp0;
             last_lp[1] = lp1;
         }

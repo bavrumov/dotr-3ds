@@ -57,7 +57,85 @@ static u64 host_ms(void)
 #endif
 }
 
+static u64 host_us(void)
+{
+#ifdef __3DS__
+    return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000000u);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000u + (u64)ts.tv_nsec / 1000u;
+#endif
+}
+
+/* ---- frame timing (host_frame) ---- */
+#define FRAME_MAX 65536
+#define FRAME_BUDGET_US 16667u
+static u32 frame_us[FRAME_MAX];
+static u8 frame_mode[FRAME_MAX];
+static u32 frame_io_us[FRAME_MAX], frame_io_kb[FRAME_MAX];
+static u32 io_us, io_bytes; /* disc reads since the last frame mark */
+static int frame_count;
+static u64 frame_last;
+
+static int cmp_u32(const void *a, const void *b)
+{
+    u32 x = *(const u32 *)a, y = *(const u32 *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void frame_report(void)
+{
+    int n = frame_count;
+    if (n == 0)
+        return;
+    static u32 sorted[FRAME_MAX];
+    u64 sum = 0, io_sum = 0, kb_sum = 0;
+    int over = 0, over2 = 0;
+    for (int i = 0; i < n; i++) {
+        io_sum += frame_io_us[i];
+        kb_sum += frame_io_kb[i];
+        sorted[i] = frame_us[i];
+        sum += frame_us[i];
+        over += frame_us[i] > FRAME_BUDGET_US;
+        over2 += frame_us[i] > 2 * FRAME_BUDGET_US;
+    }
+    qsort(sorted, (size_t)n, sizeof sorted[0], cmp_u32);
+#define PCT(p) (sorted[(int)((u64)(n - 1) * (p) / 1000)] / 1000.0)
+    printf("[frames] %d frames, mean %.2f ms; p50 %.2f p90 %.2f p99 %.2f p99.9 %.2f max %.2f ms\n", n,
+           sum / 1000.0 / n, PCT(500), PCT(900), PCT(990), PCT(999), PCT(1000));
+#undef PCT
+    printf("[frames] over 16.7 ms: %d (%.1f%%); over 33.3 ms: %d\n", over, 100.0 * over / n, over2);
+    printf("[frames] disc reads: %llu KB in %.1f ms (%.0f KB/s)\n", (unsigned long long)kb_sum, io_sum / 1000.0,
+           io_sum ? kb_sum * 1e6 / io_sum : 0.0);
+    /* the 10 slowest, by frame number (match them against the [frame N] lines above) */
+    u32 cut = sorted[n > 10 ? n - 10 : 0];
+    printf("[frames] slowest (frame: total ms, of which disc ms / KB):\n");
+    for (int i = 0, shown = 0; i < n && shown < 10; i++)
+        if (frame_us[i] >= cut) {
+            printf("[frames]  #%d: %.1f ms, disc %.1f ms / %u KB\n", i, frame_us[i] / 1000.0,
+                   frame_io_us[i] / 1000.0, (unsigned)frame_io_kb[i]);
+            shown++;
+        }
+}
+
 /* ---- imports: env ---- */
+void w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
+{
+    (void)env;
+    u64 now = host_us();
+    int f = (int)frame;
+    if (f >= 0 && f < FRAME_MAX) {
+        frame_us[f] = (u32)(now - frame_last);
+        frame_mode[f] = (u8)mode;
+        frame_io_us[f] = io_us;
+        frame_io_kb[f] = (io_bytes + 1023) / 1024;
+        if (f + 1 > frame_count)
+            frame_count = f + 1;
+    }
+    io_us = io_bytes = 0;
+    frame_last = host_us(); /* leave the driver's own logging between frames out */
+}
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
 {
     (void)env;
@@ -72,7 +150,11 @@ u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
 u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst, u32 length)
 {
     (void)env;
-    return (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
+    u64 t0 = host_us();
+    u32 n = (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
+    io_us += (u32)(host_us() - t0);
+    io_bytes += n;
+    return n;
 }
 
 void w2c_env_host_write(struct w2c_env *env, u32 fd, u32 text, u32 length)
@@ -345,6 +427,7 @@ static int run(int argc, char **argv)
     int result = run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
                           (u32)verbose);
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
+    frame_report();
     w2c_game_dotr_report(&game);
     printf("[host] module stack: %u KB of %u KB used\n",
            (unsigned)((stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024),
