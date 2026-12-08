@@ -16,6 +16,7 @@
 #include <setjmp.h>
 #ifdef __3DS__
 #include <3ds.h>
+#include <malloc.h>
 #include <sys/iosupport.h>
 #else
 #include <execinfo.h>
@@ -328,28 +329,52 @@ static void dump_frame(int f)
 }
 
 #ifdef __3DS__
+/* Automatic frame skipping: the game's logic advances one step per frame, so a slow drawn frame
+ * slows the whole game. A clock advances 1/60 s per game frame; while the game is behind it, the
+ * next frame's drawing is skipped (the logic and the GS state, transfers and palettes, still run;
+ * the screen keeps the last picture), up to SKIP_MAX in a row so the picture keeps moving. Long
+ * stalls (disc loads) reset the clock instead of being caught up. SELECT+R fast-forwards: the
+ * game runs flat out and one frame in FAST_EVERY is drawn. */
+#define SKIP_MAX 6
+#define FAST_EVERY 15
+static int draw_next_frame(int fast)
+{
+    static u64 clock;
+    static int skipped;
+    u64 t = host_us();
+    clock += FRAME_BUDGET_US;
+    if (!clock || t > clock + 100000 || fast)
+        clock = t;
+    int draw = fast ? skipped + 1 >= FAST_EVERY : t <= clock || skipped >= SKIP_MAX;
+    skipped = draw ? 0 : skipped + 1;
+    return draw;
+}
+#endif
+
+#ifdef __3DS__
 /* A timing line every PERF_EVERY frames, so a crash or a hard power-off still leaves numbers:
  * mean and worst frame, and where the mean went (game logic, GS translation on the CPU, of it
  * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
 #define PERF_EVERY 600
-static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n; } perf;
-static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms)
+static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n, drawn; } perf;
+static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int drawn)
 {
+    perf.drawn += drawn;
     static u32 dec_before;
     perf.total += total_us;
     perf.gs += gs_us;
     perf.wait += gs_c3d_wait_us();
     perf.disc += disc_us;
-    perf.gpu += gpu_ms;
+    perf.gpu += gpu_ms; /* per frame, so "gpu" is the GPU's share of the mean frame */
     if (total_us > perf.worst)
         perf.worst = total_us;
     if (++perf.n < PERF_EVERY)
         return;
     double n = perf.n;
     u32 dec = gs_hw_stats.decode_us + gs_hw_stats.hash_us;
-    printf("[perf] %d fr: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, disc %.1f; "
-           "gpu %.1f\n",
-           perf.n, perf.total / 1e3 / n, perf.worst / 1e3,
+    printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, "
+           "disc %.1f; gpu %.1f\n",
+           perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
            (double)(perf.total - perf.gs - perf.disc) / 1e3 / n, (double)(perf.gs - perf.wait) / 1e3 / n,
            (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.disc / 1e3 / n, perf.gpu / n);
     dec_before = dec;
@@ -365,18 +390,25 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     int f = (int)frame;
     WD("host_frame");
     if (gpu_on) {
-        u64 t0 = host_us();
-        gs_hw_frame();
-        gs_us_frame += (u32)(host_us() - t0);
 #ifdef __3DS__
-        float g = gs_c3d_gpu_ms();
+        float g = 0;
+#endif
+        if (gs_draw) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
+            u64 t0 = host_us();
+            gs_hw_frame();
+            gs_us_frame += (u32)(host_us() - t0);
+#ifdef __3DS__
+            g = gs_c3d_gpu_ms();
+            gpu_ms_sum += g;
+            if (g > gpu_ms_max)
+                gpu_ms_max = g;
+#endif
+        }
+#ifdef __3DS__
         static u64 perf_prev;
         if (f >= 0 && perf_prev) /* wall time from the last frame mark: game, GS and waits */
-            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g);
+            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, gs_draw);
         perf_prev = now;
-        gpu_ms_sum += g;
-        if (g > gpu_ms_max)
-            gpu_ms_max = g;
 #endif
     }
     if (f >= 0 && dump_wanted(f))
@@ -425,6 +457,11 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) /* tap the touch screen: save the frame */
         gs_c3d_screenshot();
     keys_before = keys;
+    int fast = (keys & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
+    if (fast) /* the fast-forward combination is not passed to the game */
+        keys &= ~(u32)(KEY_SELECT | KEY_R);
+    if (gpu_on)
+        gs_draw = draw_next_frame(fast);
     pad_3ds = pad_from_3ds(keys);
     int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
 #else
@@ -432,13 +469,9 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 #endif
 #ifdef __3DS__
     if (f == 200) { /* how much main heap is left once the title is loaded */
-        size_t lo = 0, hi = 64u << 20;
-        while (hi - lo > 64 * 1024) { /* largest block malloc can give */
-            size_t mid = (lo + hi) / 2;
-            void *p = malloc(mid);
-            if (p) { free(p); lo = mid; } else hi = mid;
-        }
-        printf("[host] heap: largest free block %u KB at frame 200\n", (unsigned)(lo / 1024));
+        struct mallinfo mi = mallinfo();
+        printf("[host] heap at frame 200: %u KB in use, %u KB free of %u KB\n", (unsigned)(mi.uordblks / 1024),
+               (unsigned)((envGetHeapSize() - mi.uordblks) / 1024), (unsigned)(envGetHeapSize() / 1024));
     }
 #endif
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
@@ -927,11 +960,17 @@ int main(int argc, char **argv)
     /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
      * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
      * step with docs/controls.md and pad_from_3ds. */
-    static PrintConsole bottom;
-    consoleInit(GFX_BOTTOM, &bottom);
+    static PrintConsole header, bottom;
+    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: the controls, pinned; the log scrolls below */
+    consoleSetWindow(&header, 0, 0, 40, 6);
     printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
-           "hold at launch: L=AI duel, R=GPU bench\n\n");
+           "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
+           "hold at launch: L=AI duel, R=GPU bench\n"
+           "----------------------------------------");
+    bottom = header;
+    consoleSetWindow(&bottom, 0, 6, 40, 24);
+    consoleSelect(&bottom);
     remove(DOTR_LOG_PREV); /* keep the previous run's log: a hang needs a relaunch to read it */
     rename(DOTR_LOG, DOTR_LOG_PREV);
     log_file = fopen(DOTR_LOG, "w");
