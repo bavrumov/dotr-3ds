@@ -1,0 +1,263 @@
+/* macOS model of the citro3D backend (gs_gpu.h): rasterizes the translated batches into a
+ * 400 x 240 image the way the PICA200 setup in gs_c3d.c does (combiner, alpha test, depth test,
+ * blending, perspective-correct texture coordinates, clamp/repeat, nearest/bilinear), so the GS
+ * translation can be compared with the reference GS before it runs on the console. */
+#ifndef __3DS__
+#include "gs_gpu.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct stex {
+    int w, h;
+    uint32_t *px; /* 0xAABBGGRR, row 0 at t = 0 */
+};
+
+static uint32_t color[GPU_W * GPU_H], shown[GPU_W * GPU_H];
+static float depth[GPU_W * GPU_H];
+static struct gpu_vertex vbo[60000];
+
+static void *tex_create(int w, int h, int fmt)
+{
+    (void)fmt;
+    struct stex *t = calloc(1, sizeof *t);
+    t->w = w;
+    t->h = h;
+    t->px = calloc((size_t)w * (size_t)h, 4);
+    return t;
+}
+
+static void tex_strip(void *p, int y0, const uint32_t *rgba)
+{
+    struct stex *t = p;
+    memcpy(&t->px[y0 * t->w], rgba, (size_t)t->w * 8 * 4);
+}
+
+#include <stdio.h>
+static void tex_done(void *p)
+{
+    static int n;
+    const char *dir = getenv("SIM_DUMPTEX"); /* debugging: write each decoded texture (RGB | A) */
+    if (!dir)
+        return;
+    struct stex *t = p;
+    char path[512];
+    snprintf(path, sizeof path, "%s/tex_%03d_%dx%d.ppm", dir, n++, t->w, t->h);
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return;
+    fprintf(f, "P6\n%d %d\n255\n", t->w * 2, t->h);
+    for (int y = 0; y < t->h; y++)
+        for (int x = 0; x < t->w * 2; x++) {
+            uint32_t c = t->px[y * t->w + (x % t->w)];
+            uint8_t o[3] = {(uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16)};
+            if (x >= t->w)
+                o[0] = o[1] = o[2] = (uint8_t)(c >> 24);
+            fwrite(o, 1, 3, f);
+        }
+    fclose(f);
+}
+
+static void tex_delete(void *p)
+{
+    struct stex *t = p;
+    free(t->px);
+    free(t);
+}
+
+static struct gpu_vertex *get_vbo(int *cap)
+{
+    *cap = (int)(sizeof vbo / sizeof vbo[0]);
+    return vbo;
+}
+
+static int wrapc(int c, int n, int repeat)
+{
+    if (repeat)
+        return c & (n - 1);
+    return c < 0 ? 0 : c >= n ? n - 1 : c;
+}
+
+/* texel colour as floats 0..1 */
+static void fetch(const struct stex *t, int x, int y, int ws, int wt, float o[4])
+{
+    uint32_t c = t->px[wrapc(y, t->h, wt) * t->w + wrapc(x, t->w, ws)];
+    for (int i = 0; i < 4; i++)
+        o[i] = (float)((c >> (i * 8)) & 255) / 255.0f;
+}
+
+static void sample(const struct stex *t, float s, float tt, int linear, int ws, int wt, float o[4])
+{
+    float u = s * (float)t->w - 0.5f, v = tt * (float)t->h - 0.5f;
+    if (!linear) {
+        fetch(t, (int)floorf(u + 0.5f), (int)floorf(v + 0.5f), ws, wt, o);
+        return;
+    }
+    int x0 = (int)floorf(u), y0 = (int)floorf(v);
+    float fx = u - (float)x0, fy = v - (float)y0, a[4], b[4], c[4], d[4];
+    fetch(t, x0, y0, ws, wt, a);
+    fetch(t, x0 + 1, y0, ws, wt, b);
+    fetch(t, x0, y0 + 1, ws, wt, c);
+    fetch(t, x0 + 1, y0 + 1, ws, wt, d);
+    for (int i = 0; i < 4; i++)
+        o[i] = (a[i] * (1 - fx) + b[i] * fx) * (1 - fy) + (c[i] * (1 - fx) + d[i] * fx) * fy;
+}
+
+static int test(int func, float a, float b)
+{
+    switch (func) {
+    case GPU_T_NEVER: return 0;
+    case GPU_T_ALWAYS: return 1;
+    case GPU_T_EQUAL: return a == b;
+    case GPU_T_NOTEQUAL: return a != b;
+    case GPU_T_LESS: return a < b;
+    case GPU_T_LEQUAL: return a <= b;
+    case GPU_T_GREATER: return a > b;
+    default: return a >= b;
+    }
+}
+
+static float factor(int f, float as, float ad, float ac)
+{
+    switch (f) {
+    case GPU_F_ZERO: return 0;
+    case GPU_F_ONE: return 1;
+    case GPU_F_SRC_ALPHA: return as;
+    case GPU_F_ONE_MINUS_SRC_ALPHA: return 1 - as;
+    case GPU_F_DST_ALPHA: return ad;
+    case GPU_F_ONE_MINUS_DST_ALPHA: return 1 - ad;
+    case GPU_F_CONST_ALPHA: return ac;
+    default: return 1 - ac;
+    }
+}
+
+int gs_sim_trace;
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+static void triangle(const struct gpu_state *st, const struct gpu_vertex *v)
+{
+    const struct stex *tex = st->tex;
+    float x[3], y[3];
+    for (int i = 0; i < 3; i++) {
+        x[i] = v[i].x;
+        y[i] = v[i].y;
+    }
+    float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    if (area == 0)
+        return;
+    int minx = (int)floorf(fminf(x[0], fminf(x[1], x[2]))), maxx = (int)ceilf(fmaxf(x[0], fmaxf(x[1], x[2])));
+    int miny = (int)floorf(fminf(y[0], fminf(y[1], y[2]))), maxy = (int)ceilf(fmaxf(y[0], fmaxf(y[1], y[2])));
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > GPU_W) maxx = GPU_W;
+    if (maxy > GPU_H) maxy = GPU_H;
+    /* texels per pixel (affine estimate) picks the minification filter, as the PICA does */
+    int linear = st->mag_linear;
+    if (tex) {
+        float dsdx = ((v[1].s - v[0].s) * (y[2] - y[0]) - (v[2].s - v[0].s) * (y[1] - y[0])) / area;
+        float dtdy = ((v[2].t - v[0].t) * (x[1] - x[0]) - (v[1].t - v[0].t) * (x[2] - x[0])) / area;
+        if (fabsf(dsdx) * (float)tex->w > 1.0f || fabsf(dtdy) * (float)tex->h > 1.0f)
+            linear = getenv("SIM_NEAREST") ? 0 : 1; /* min filter is always linear */
+    }
+    float ac = st->const_alpha / 255.0f, aref = (float)st->aref;
+    for (int py = miny; py < maxy; py++)
+        for (int px = minx; px < maxx; px++) {
+            float fx = (float)px + 0.5f, fy = (float)py + 0.5f;
+            float b0 = ((x[1] - fx) * (y[2] - fy) - (x[2] - fx) * (y[1] - fy)) / area;
+            float b1 = ((x[2] - fx) * (y[0] - fy) - (x[0] - fx) * (y[2] - fy)) / area;
+            float b2 = 1 - b0 - b1;
+            if (b0 < 0 || b1 < 0 || b2 < 0)
+                continue;
+            float p0 = b0 / v[0].w, p1 = b1 / v[1].w, p2 = b2 / v[2].w, ps = p0 + p1 + p2;
+            p0 /= ps;
+            p1 /= ps;
+            p2 /= ps;
+            float col[4], out[4];
+            for (int i = 0; i < 4; i++)
+                col[i] = (p0 * v[0].rgba[i] + p1 * v[1].rgba[i] + p2 * v[2].rgba[i]) / 255.0f;
+            float z = v[0].z + b1 * (v[1].z - v[0].z) + b2 * (v[2].z - v[0].z); /* equal stays equal */
+            if (tex) {
+                float t[4];
+                sample(tex, p0 * v[0].s + p1 * v[1].s + p2 * v[2].s, p0 * v[0].t + p1 * v[1].t + p2 * v[2].t,
+                       linear, st->wrap_s, st->wrap_t, t);
+                switch (st->comb) {
+                case GPU_COMB_MODULATE:
+                case GPU_COMB_MODULATE_RGB:
+                    for (int i = 0; i < 3; i++)
+                        out[i] = clamp01(t[i] * col[i] * 2);
+                    out[3] = st->comb == GPU_COMB_MODULATE ? t[3] * col[3] : col[3];
+                    break;
+                default:
+                    for (int i = 0; i < 3; i++)
+                        out[i] = t[i];
+                    out[3] = st->comb == GPU_COMB_DECAL ? t[3] : col[3];
+                    break;
+                }
+            } else {
+                memcpy(out, col, sizeof out);
+            }
+            if (gs_sim_trace && px == 18 && py == 185)
+                printf("[probe] tri (%.1f,%.1f a%d) (%.1f,%.1f a%d) (%.1f,%.1f a%d)\n", x[0], y[0], v[0].rgba[3], x[1],
+                       y[1], v[1].rgba[3], x[2], y[2], v[2].rgba[3]);
+            if (gs_sim_trace && px == 18 && py == 185)
+                printf("[probe] z %.9f d %.9f st %p comb %d out %.3f %.3f %.3f %.3f col %.3f %.3f %.3f %.3f\n", z, depth[py * GPU_W + px], (void *)st->tex,
+                       st->comb, out[0], out[1], out[2], out[3], col[0], col[1], col[2], col[3]);
+            if (!test(st->afunc, roundf(out[3] * 255), aref))
+                continue;
+            int i = py * GPU_W + px;
+            if (!test(st->zfunc, z, depth[i])) {
+                if (gs_sim_trace && px == 18 && py == 185)
+                    printf("[probe] depth fail\n");
+                continue;
+            }
+            if (st->zwrite)
+                depth[i] = z;
+            if (!st->cwrite)
+                continue;
+            uint32_t d = color[i];
+            float dc[4];
+            for (int k = 0; k < 4; k++)
+                dc[k] = (float)((d >> (k * 8)) & 255) / 255.0f;
+            if (st->blend) {
+                float fs = factor(st->src, out[3], dc[3], ac), fd = factor(st->dst, out[3], dc[3], ac);
+                for (int k = 0; k < 3; k++) {
+                    float a = out[k] * fs, b = dc[k] * fd;
+                    out[k] = clamp01(st->eq == GPU_EQ_ADD ? a + b : st->eq == GPU_EQ_SUB ? a - b : b - a);
+                }
+            }
+            uint32_t o = 0;
+            for (int k = 0; k < 4; k++)
+                o |= (uint32_t)lroundf(clamp01(out[k]) * 255) << (k * 8);
+            color[i] = o;
+        }
+}
+
+static void draw(const struct gpu_state *st, int first, int count)
+{
+    if (gs_sim_trace)
+        printf("[sim] draw %d+%d tex %p comb %d blend %d eq %d src %d dst %d afunc %d aref %d z %d/%d cw %d "
+               "v0 (%.1f,%.1f) st (%.3f,%.3f) rgba %02x%02x%02x%02x\n",
+               first, count, st->tex, st->comb, st->blend, st->eq, st->src, st->dst, st->afunc, st->aref,
+               st->zfunc, st->zwrite, st->cwrite, vbo[first].x, vbo[first].y, vbo[first].s, vbo[first].t,
+               vbo[first].rgba[3], vbo[first].rgba[2], vbo[first].rgba[1], vbo[first].rgba[0]);
+    for (int i = first; i + 2 < first + count; i += 3)
+        triangle(st, &vbo[i]);
+}
+
+static void frame_begin(void)
+{
+    for (int i = 0; i < GPU_W * GPU_H; i++) {
+        color[i] = 0xff000000u;
+        depth[i] = 0;
+    }
+}
+
+static void frame_end(void) { memcpy(shown, color, sizeof shown); }
+
+static const struct gpu_backend backend = {tex_create, tex_strip, tex_done, tex_delete, get_vbo,
+                                           draw, frame_begin, frame_end, NULL};
+
+const struct gpu_backend *gs_sim_backend(void) { return &backend; }
+const uint32_t *gs_sim_pixels(void) { return shown; }
+#endif

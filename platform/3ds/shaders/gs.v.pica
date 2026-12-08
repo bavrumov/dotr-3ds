@@ -1,0 +1,30 @@
+; GS -> GPU vertex shader (gs_hw.c / gs_c3d.c). Input position: top-screen pixels x (0..400),
+; y (0..240), depth d (0..1, larger nearer) and w = 1/Q. Output: the top screen's rotated clip
+; space, as Mtx_OrthoTilt(0, 400, 240, 0) gives it (clip x = 1 - y/120, clip y = 1 - x/200),
+; z = -d (C3D_DepthMap's default maps it back to d), everything times w so the GPU's perspective
+; divide gives the screen position and perspective-correct texture coordinates. Texture t is
+; flipped (1 - t): the PICA samples t = 1 from the first row in memory, where gs_c3d.c puts row 0.
+.constf k(-0.0083333333, -0.005, -1.0, 0.0)
+.constf kadd(1.0, 1.0, 0.0, 1.0)
+.constf ktm(1.0, -1.0, 1.0, 1.0)
+.constf kta(0.0, 1.0, 0.0, 0.0)
+.constf kcol(0.0039215686, 0.0039215686, 0.0039215686, 0.0039215686) ; bytes -> 0..1
+
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+.alias inpos v0
+.alias intc v1
+.alias inclr v2
+
+.proc main
+	mov r1, inpos.yxzw
+	mul r0, k, r1
+	add r0, kadd, r0
+	mul outpos, inpos.wwww, r0
+	mul r2, ktm, intc
+	add outtc0, kta, r2
+	mul outclr, kcol, inclr
+	end
+.end

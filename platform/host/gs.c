@@ -1,6 +1,7 @@
 /* Software GS: see gs.h. Register and field layouts are the GS's (GS User's Manual); memory
  * layouts are the GS local-memory swizzles (page / block / column tables below). */
 #include "gs.h"
+#include "gs_hw.h"
 #include "segmem.h"
 
 #include <math.h>
@@ -18,6 +19,11 @@ void gs_stats_reset(void) { memset(&gs_stats, 0, sizeof gs_stats); }
  * Local memory (4 MB) and its layouts
  * ------------------------------------------------------------------------------------------- */
 static uint32_t vram[1 << 20];
+const uint32_t *gs_vram_words = vram;
+uint32_t gs_page_gen[512];
+uint32_t gs_clut_gen;
+void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
+                   const struct ctx *cx, uint64_t attr);
 #define VRAM16 ((uint16_t *)vram)
 #define VRAM8 ((uint8_t *)vram)
 
@@ -140,28 +146,44 @@ static uint32_t read_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint
 
 static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v)
 {
-    uint32_t *w;
+    uint32_t *w, i, old;
     switch (psm) {
-    case PSMCT32: vram[addr32(bp, bw, x, y, 0)] = v; break;
-    case PSMZ32: vram[addr32(bp, bw, x, y, 24)] = v; break;
-    case PSMCT24: w = &vram[addr32(bp, bw, x, y, 0)]; *w = (*w & 0xff000000) | (v & 0xffffff); break;
-    case PSMZ24: w = &vram[addr32(bp, bw, x, y, 24)]; *w = (*w & 0xff000000) | (v & 0xffffff); break;
-    case PSMCT16: VRAM16[addr16(bp, bw, x, y, 0, 0)] = (uint16_t)v; break;
-    case PSMCT16S: VRAM16[addr16(bp, bw, x, y, 1, 0)] = (uint16_t)v; break;
-    case PSMZ16: VRAM16[addr16(bp, bw, x, y, 0, 24)] = (uint16_t)v; break;
-    case PSMZ16S: VRAM16[addr16(bp, bw, x, y, 1, 24)] = (uint16_t)v; break;
-    case PSMT8: VRAM8[addr8(bp, bw, x, y)] = (uint8_t)v; break;
+    case PSMCT32: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = v; break;
+    case PSMZ32: w = &vram[i = addr32(bp, bw, x, y, 24)]; old = *w; *w = v; break;
+    case PSMCT24: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = (*w & 0xff000000) | (v & 0xffffff); break;
+    case PSMZ24: w = &vram[i = addr32(bp, bw, x, y, 24)]; old = *w; *w = (*w & 0xff000000) | (v & 0xffffff); break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: {
+        uint32_t n = addr16(bp, bw, x, y, psm == PSMCT16S || psm == PSMZ16S, psm >= PSMZ32 ? 24 : 0);
+        old = VRAM16[n];
+        VRAM16[n] = (uint16_t)v;
+        if (old != (uint16_t)v)
+            gs_page_gen[n >> 12]++;
+        return;
+    }
+    case PSMT8: {
+        uint32_t n = addr8(bp, bw, x, y);
+        old = VRAM8[n];
+        VRAM8[n] = (uint8_t)v;
+        if (old != (uint8_t)v)
+            gs_page_gen[n >> 13]++;
+        return;
+    }
     case PSMT4: {
         uint32_t n = addr4(bp, bw, x, y);
         uint8_t *b = &VRAM8[n >> 1];
+        old = *b;
         *b = (n & 1) ? (uint8_t)((*b & 0x0f) | (v << 4)) : (uint8_t)((*b & 0xf0) | (v & 15));
-        break;
+        if (old != *b)
+            gs_page_gen[n >> 14]++;
+        return;
     }
-    case PSMT8H: w = &vram[addr32(bp, bw, x, y, 0)]; *w = (*w & 0x00ffffff) | (v << 24); break;
-    case PSMT4HL: w = &vram[addr32(bp, bw, x, y, 0)]; *w = (*w & 0xf0ffffff) | ((v & 15) << 24); break;
-    case PSMT4HH: w = &vram[addr32(bp, bw, x, y, 0)]; *w = (*w & 0x0fffffff) | (v << 28); break;
-    default: vram[addr32(bp, bw, x, y, 0)] = v; break;
+    case PSMT8H: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = (*w & 0x00ffffff) | (v << 24); break;
+    case PSMT4HL: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = (*w & 0xf0ffffff) | ((v & 15) << 24); break;
+    case PSMT4HH: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = (*w & 0x0fffffff) | (v << 28); break;
+    default: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = v; break;
     }
+    if (old != *w)
+        gs_page_gen[i >> 11]++;
 }
 
 static int psm_bits(uint32_t psm)
@@ -178,9 +200,6 @@ static int psm_bits(uint32_t psm)
 /* ---------------------------------------------------------------------------------------------
  * GS registers
  * ------------------------------------------------------------------------------------------- */
-struct ctx {
-    uint64_t tex0, tex1, clamp, xyoffset, scissor, alpha, test, fba, frame, zbuf;
-};
 static struct {
     uint64_t prim, prmode, rgbaq, st, uv, fog, texa, fogcol, colclamp, dthe, pabe, prmodecont;
     uint64_t bitbltbuf, trxpos, trxreg, texclut;
@@ -210,6 +229,7 @@ static void load_clut(uint64_t tex0)
     uint32_t csa = bits(tex0, 56, 5);
     int n = (psm == PSMT8 || psm == PSMT8H) ? 256 : 16;
     gs_stats.clut_loads++;
+    int changed = 0;
     for (int i = 0; i < n; i++) {
         uint32_t x, y;
         if (csm) { /* CSM2: a line at TEXCLUT */
@@ -226,12 +246,18 @@ static void load_clut(uint64_t tex0)
         uint32_t bw = csm ? bits(r.texclut, 0, 6) : 1;
         if (cpsm == PSMCT32 || cpsm == PSMCT24) {
             uint32_t idx = n == 256 ? (uint32_t)i : ((csa & 15) * 16 + (uint32_t)i) & 255;
-            clut32[idx] = vram[addr32(cbp, bw, x, y, 0)];
+            uint32_t c = vram[addr32(cbp, bw, x, y, 0)];
+            changed |= clut32[idx] != c;
+            clut32[idx] = c;
         } else {
             uint32_t idx = n == 256 ? (uint32_t)i : (csa * 16 + (uint32_t)i) & 511;
-            clut16[idx] = VRAM16[addr16(cbp, bw, x, y, cpsm == PSMCT16S, 0)];
+            uint16_t c = VRAM16[addr16(cbp, bw, x, y, cpsm == PSMCT16S, 0)];
+            changed |= clut16[idx] != c;
+            clut16[idx] = c;
         }
     }
+    if (changed)
+        gs_clut_gen++;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -270,8 +296,14 @@ static void trx_ct32(const uint32_t *q, int words)
         uint32_t block = trx.bp + page * 32 + block32[(y >> 3) & 3][((x & 2047) >> 3) & 7];
         const uint8_t *col = column32[y & 7];
         uint32_t base = block * 64;
-        for (int i = 0; i < run; i++)
-            vram[(base + col[(x + (uint32_t)i) & 7]) & 0xfffff] = q[i];
+        uint32_t diff = 0;
+        for (int i = 0; i < run; i++) {
+            uint32_t *w = &vram[(base + col[(x + (uint32_t)i) & 7]) & 0xfffff];
+            diff |= *w ^ q[i];
+            *w = q[i];
+        }
+        if (diff)
+            gs_page_gen[(base >> 11) & 511]++;
         q += run;
         words -= run;
         trx.x += (uint32_t)run;
@@ -340,14 +372,6 @@ static void trx_start(uint32_t dir)
 /* ---------------------------------------------------------------------------------------------
  * Drawing
  * ------------------------------------------------------------------------------------------- */
-struct vtx {
-    int32_t x, y;  /* 12.4 window coordinates (offset applied) */
-    uint32_t z;
-    uint8_t rgba[4];
-    float s, t, q; /* ST and Q */
-    int32_t u, v;  /* 10.4 texel coordinates */
-    uint8_t fog;
-};
 static struct vtx vq[3];
 static int vcount;
 static uint64_t gs_xyz; /* the XYZ register being written, and whether it has F */
@@ -386,6 +410,31 @@ static uint32_t texel(uint64_t tex0, uint32_t x, uint32_t y)
         return expand16(clut16[four ? ((csa * 16 + v) & 511) : v], r.texa);
     }
     }
+}
+
+uint32_t gs_texel(uint64_t tex0, uint32_t x, uint32_t y) { return texel(tex0, x, y); }
+uint64_t gs_reg_texa(void) { return r.texa; }
+
+uint64_t gs_clut_hash(uint64_t tex0)
+{
+    uint32_t psm = bits(tex0, 20, 6), cpsm = bits(tex0, 51, 4), csa = bits(tex0, 56, 5);
+    int n;
+    if (psm == PSMT8 || psm == PSMT8H)
+        n = 256;
+    else if (psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH)
+        n = 16;
+    else
+        return 0;
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ cpsm;
+    for (int i = 0; i < n; i++) {
+        uint32_t v;
+        if (cpsm == PSMCT32 || cpsm == PSMCT24)
+            v = clut32[n == 256 ? (uint32_t)i : (((csa & 15) * 16 + (uint32_t)i) & 255)];
+        else
+            v = clut16[n == 256 ? (uint32_t)i : ((csa * 16 + (uint32_t)i) & 511)];
+        h = (h ^ v) * 0x100000001b3ull;
+    }
+    return h;
 }
 
 static int wrap(int c, int size, uint32_t mode, int minv, int maxv)
@@ -634,9 +683,11 @@ static void draw_triangle(const struct vtx *v0, const struct vtx *v1, const stru
                 }
                 c = tex_func(cx, sample(cx, u, v), c);
             }
-            double z = (double)w[0] * vv[0]->z + (double)w[1] * vv[1]->z + (double)w[2] * vv[2]->z;
+            /* relative to vertex 0, so equal Z stays exactly equal (2D layers rely on >= ties) */
+            double z = (double)vv[0]->z + (double)w[1] * ((double)vv[1]->z - vv[0]->z) +
+                       (double)w[2] * ((double)vv[2]->z - vv[0]->z);
             uint8_t fog = (uint8_t)(w[0] * vv[0]->fog + w[1] * vv[1]->fog + w[2] * vv[2]->fog);
-            fragment(cx, attr, px, py, (uint32_t)z, c, fog);
+            fragment(cx, attr, px, py, (uint32_t)(z + 0.5), c, fog); /* rounded: equal Z must stay equal */
         }
     }
 }
@@ -693,43 +744,43 @@ static void vertex_kick(int draw)
         gs_poll_hook();
     if (draw && gs_trace)
         printf("[gst] prim %u attr %03llx rgba %08x xy (%d,%d)-(%d,%d) uv (%d,%d)-(%d,%d) tex0 %016llx "
-               "frame %llx alpha %llx test %llx zbuf %llx\n",
+               "frame %llx alpha %llx test %llx zbuf %llx z %x/%x\n",
                (unsigned)prim, (unsigned long long)(attr & 0x7f8), (unsigned)pack(v.rgba), (int)(vq[0].x >> 4),
                (int)(vq[0].y >> 4), (int)(v.x >> 4), (int)(v.y >> 4), (int)(vq[0].u >> 4), (int)(vq[0].v >> 4),
                (int)(v.u >> 4), (int)(v.v >> 4), (unsigned long long)cx->tex0,
                (unsigned long long)cx->frame, (unsigned long long)cx->alpha, (unsigned long long)cx->test,
-               (unsigned long long)cx->zbuf);
+               (unsigned long long)cx->zbuf, (unsigned)vq[0].z, (unsigned)v.z);
     switch (prim) {
     case 0:
-        if (draw) fragment(cx, attr, v.x >> 4, v.y >> 4, v.z, pack(v.rgba), v.fog);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(0, &v, NULL, NULL, cx, attr); else fragment(cx, attr, v.x >> 4, v.y >> 4, v.z, pack(v.rgba), v.fog); }
         vcount = 0;
         break;
     case 1:
-        if (draw) draw_line(&vq[0], &vq[1]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(1, &vq[0], &vq[1], NULL, cx, attr); else draw_line(&vq[0], &vq[1]); }
         vcount = 0;
         break;
     case 2:
-        if (draw) draw_line(&vq[0], &vq[1]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(1, &vq[0], &vq[1], NULL, cx, attr); else draw_line(&vq[0], &vq[1]); }
         vq[0] = vq[1];
         vcount = 1;
         break;
     case 3:
-        if (draw) draw_triangle(&vq[0], &vq[1], &vq[2]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(3, &vq[0], &vq[1], &vq[2], cx, attr); else draw_triangle(&vq[0], &vq[1], &vq[2]); }
         vcount = 0;
         break;
     case 4:
-        if (draw) draw_triangle(&vq[0], &vq[1], &vq[2]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(3, &vq[0], &vq[1], &vq[2], cx, attr); else draw_triangle(&vq[0], &vq[1], &vq[2]); }
         vq[0] = vq[1];
         vq[1] = vq[2];
         vcount = 2;
         break;
     case 5:
-        if (draw) draw_triangle(&vq[0], &vq[1], &vq[2]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(3, &vq[0], &vq[1], &vq[2], cx, attr); else draw_triangle(&vq[0], &vq[1], &vq[2]); }
         vq[1] = vq[2];
         vcount = 2;
         break;
     case 6:
-        if (draw) draw_sprite(&vq[0], &vq[1]);
+        if (draw) { if (gs_hw_prim) gs_hw_prim(6, &vq[0], &vq[1], NULL, cx, attr); else draw_sprite(&vq[0], &vq[1]); }
         vcount = 0;
         break;
     default:
