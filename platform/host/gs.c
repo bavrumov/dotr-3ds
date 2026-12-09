@@ -229,6 +229,20 @@ static void load_clut(uint64_t tex0)
     uint32_t csa = bits(tex0, 56, 5);
     int n = (psm == PSMT8 || psm == PSMT8H) ? 256 : 16;
     gs_stats.clut_loads++;
+    /* The same load as last time from memory that has not changed since (the page generations of
+     * the CLUT's blocks) leaves the CLUT buffer as it is. Games reload the CLUT with every TEX0. */
+    static uint64_t last_key = ~0ull, last_texclut;
+    static uint32_t last_gen0, last_gen1;
+    uint64_t key = (uint64_t)cbp | (uint64_t)cpsm << 14 | (uint64_t)csm << 18 | (uint64_t)csa << 19 |
+                   (uint64_t)n << 24;
+    uint32_t pg0 = (cbp >> 5) & 511, pg1 = ((cbp + 31) >> 5) & 511; /* a CSM2 line can span 2 pages */
+    if (key == last_key && (!csm || r.texclut == last_texclut) && gs_page_gen[pg0] == last_gen0 &&
+        gs_page_gen[pg1] == last_gen1)
+        return;
+    last_key = key;
+    last_texclut = r.texclut;
+    last_gen0 = gs_page_gen[pg0];
+    last_gen1 = gs_page_gen[pg1];
     int changed = 0;
     for (int i = 0; i < n; i++) {
         uint32_t x, y;
@@ -286,6 +300,34 @@ static void trx_pixel(uint32_t v)
 static void trx_ct32(const uint32_t *q, int words)
 {
     while (words > 0 && trx.y < trx.h) {
+        /* whole 8-pixel runs of one row: a block row is words {0,1,4,5,8,9,12,13} from its start.
+         * Unchanged data (most re-sent textures) is only compared, not stored. */
+        if (((trx.x0 + trx.x) & 7) == 0 && words >= 8 && trx.w - trx.x >= 8) {
+            uint32_t y = (trx.y0 + trx.y) & 2047;
+            uint32_t rowpage = trx.bp + (y >> 5) * trx.bw * 32;
+            const uint8_t *brow = block32[(y >> 3) & 3];
+            uint32_t coff = column32[y & 7][0];
+            do {
+                uint32_t x = (trx.x0 + trx.x) & 2047;
+                uint32_t base = (rowpage + (x >> 6) * 32 + brow[(x >> 3) & 7]) * 64;
+                uint32_t *w = &vram[(base + coff) & 0xfffff];
+                uint32_t diff = (w[0] ^ q[0]) | (w[1] ^ q[1]) | (w[4] ^ q[2]) | (w[5] ^ q[3]) |
+                                (w[8] ^ q[4]) | (w[9] ^ q[5]) | (w[12] ^ q[6]) | (w[13] ^ q[7]);
+                if (diff) {
+                    w[0] = q[0], w[1] = q[1], w[4] = q[2], w[5] = q[3];
+                    w[8] = q[4], w[9] = q[5], w[12] = q[6], w[13] = q[7];
+                    gs_page_gen[(base >> 11) & 511]++;
+                }
+                q += 8;
+                words -= 8;
+                trx.x += 8;
+            } while (words >= 8 && trx.w - trx.x >= 8);
+            if (trx.x >= trx.w) {
+                trx.x = 0;
+                trx.y++;
+            }
+            continue;
+        }
         uint32_t x = trx.x0 + trx.x, y = (trx.y0 + trx.y) & 2047;
         int run = 8 - (int)(x & 7);
         if (run > (int)(trx.w - trx.x))
@@ -316,12 +358,74 @@ static void trx_ct32(const uint32_t *q, int words)
         trx.active = 0;
 }
 
+/* CT16, T8 and T4 uploads, one block-row run at a time: the pixels of a run (up to 16 or 32 of
+ * one row) share a base address and a column table row; the page generation is bumped once per
+ * changed run. Pixel pi of the call's data is bits pi*bpp.. of the word stream. */
+#define TRX_RUNS(SPAN, PPW, SETUP, STORE)                                                          \
+    uint32_t total = (uint32_t)words * PPW, pi = 0;                                                \
+    while (pi < total && trx.y < trx.h) {                                                          \
+        uint32_t x = (trx.x0 + trx.x) & 2047, y = (trx.y0 + trx.y) & 2047;                         \
+        uint32_t len = SPAN - (x & (SPAN - 1));                                                    \
+        if (len > trx.w - trx.x)                                                                   \
+            len = trx.w - trx.x;                                                                   \
+        if (len > total - pi)                                                                      \
+            len = total - pi;                                                                      \
+        SETUP                                                                                      \
+        uint32_t dirty = 0;                                                                        \
+        for (uint32_t j = 0; j < len; j++, pi++) {                                                 \
+            uint32_t xx = (x + j) & (SPAN - 1);                                                    \
+            uint32_t p = (q[pi / PPW] >> ((pi % PPW) * (32 / PPW))) & ((1u << (32 / PPW)) - 1);   \
+            STORE                                                                                  \
+        }                                                                                          \
+        if (dirty)                                                                                 \
+            gs_page_gen[page]++;                                                                   \
+        trx.x += len;                                                                              \
+        if (trx.x >= trx.w) {                                                                      \
+            trx.x = 0;                                                                             \
+            trx.y++;                                                                               \
+        }                                                                                          \
+    }                                                                                              \
+    if (trx.y >= trx.h)                                                                            \
+        trx.active = 0;
+
+static void trx_ct16(const uint32_t *q, int words)
+{
+    TRX_RUNS(16, 2,
+             uint32_t base = (trx.bp + ((y >> 6) * trx.bw + (x >> 6)) * 32 + block16[(y >> 3) & 7][(x >> 4) & 3]) * 128;
+             const uint8_t *col = column16[y & 7]; uint32_t page = (base & 0x1fffff) >> 12;,
+             uint16_t *d = &VRAM16[(base + col[xx]) & 0x1fffff];
+             dirty |= *d ^ p; *d = (uint16_t)p;)
+}
+
+static void trx_t8(const uint32_t *q, int words)
+{
+    TRX_RUNS(16, 4,
+             uint32_t base = (trx.bp + ((y >> 6) * (trx.bw >> 1) + (x >> 7)) * 32 + block32[(y >> 4) & 3][(x >> 4) & 7]) * 256;
+             const uint8_t *col = column8[y & 15]; uint32_t page = (base & 0x3fffff) >> 13;,
+             uint8_t *d = &VRAM8[(base + col[xx]) & 0x3fffff];
+             dirty |= *d ^ p; *d = (uint8_t)p;)
+}
+
+static void trx_t4(const uint32_t *q, int words)
+{
+    TRX_RUNS(32, 8,
+             uint32_t base = (trx.bp + ((y >> 7) * (trx.bw >> 1) + (x >> 7)) * 32 + block16[(y >> 4) & 7][(x >> 5) & 3]) * 512 + ((y & 8) ? 256 : 0);
+             const uint16_t *col = column4_half[y & 7]; uint32_t page = (base & 0x7fffff) >> 14;,
+             uint32_t n = (base + col[xx]) & 0x7fffff; uint8_t *d = &VRAM8[n >> 1];
+             uint32_t sh = (n & 1) * 4; uint8_t nv = (uint8_t)((*d & ~(15u << sh)) | (p << sh));
+             dirty |= *d ^ nv; *d = nv;)
+}
+
 static void trx_data(const uint32_t *q, int words)
 {
     if (!trx.active)
         return;
     if (gs_fast_uploads && trx.psm == PSMCT32 && !trx.acc_bits) {
         trx_ct32(q, words);
+        return;
+    }
+    if (gs_fast_uploads && (trx.psm == PSMCT16 || trx.psm == PSMT8 || trx.psm == PSMT4) && !trx.acc_bits) {
+        (trx.psm == PSMT4 ? trx_t4 : trx.psm == PSMT8 ? trx_t8 : trx_ct16)(q, words);
         return;
     }
     int bpp = psm_bits(trx.psm);
@@ -425,6 +529,12 @@ uint64_t gs_clut_hash(uint64_t tex0)
         n = 16;
     else
         return 0;
+    /* memo: the CLUT buffer changes only in load_clut (gs_clut_gen), so a hash holds until then */
+    static struct { uint32_t gen, sel; uint64_t h; } memo[8];
+    uint32_t sel = 1u | cpsm << 1 | csa << 5 | (uint32_t)(n == 256) << 10;
+    unsigned mi = (sel * 2654435761u) >> 29;
+    if (memo[mi].sel == sel && memo[mi].gen == gs_clut_gen)
+        return memo[mi].h;
     uint64_t h = 0x9e3779b97f4a7c15ull ^ cpsm;
     for (int i = 0; i < n; i++) {
         uint32_t v;
@@ -434,6 +544,9 @@ uint64_t gs_clut_hash(uint64_t tex0)
             v = clut16[n == 256 ? (uint32_t)i : ((csa * 16 + (uint32_t)i) & 511)];
         h = (h ^ v) * 0x100000001b3ull;
     }
+    memo[mi].sel = sel;
+    memo[mi].gen = gs_clut_gen;
+    memo[mi].h = h;
     return h;
 }
 
@@ -1023,11 +1136,24 @@ static const uint32_t *qptr(uint32_t addr, uint32_t qwc)
 
 static void send(int vif1, const uint32_t *q, uint32_t qwc)
 {
-    if (vif1) {
-        for (uint32_t i = 0; i < qwc * 4; i++)
-            vif_word(q[i]);
-    } else {
+    if (!vif1) {
         gif_feed(&path3, q, qwc);
+        return;
+    }
+    uint32_t n = qwc * 4, i = 0;
+    while (i < n) {
+        if (vif.direct >= 4 && vif.qn == 0 && n - i >= 4) { /* DIRECT data: whole quadwords at once */
+            uint32_t qw = (vif.direct < n - i ? vif.direct : n - i) / 4;
+            gif_feed(&path2, q + i, qw);
+            i += qw * 4;
+            vif.direct -= qw * 4;
+        } else if (vif.skip && !vif.direct) { /* VU1 data, not used yet */
+            uint32_t k = vif.skip < n - i ? vif.skip : n - i;
+            vif.skip -= k;
+            i += k;
+        } else {
+            vif_word(q[i++]);
+        }
     }
 }
 

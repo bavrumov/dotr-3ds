@@ -87,7 +87,7 @@ static void tex_touch(struct tex *t)
 static struct tex *buckets[TEX_BUCKETS];
 
 /* Last lookup per key: skips hashing while the source pages and CLUT have not changed. */
-#define RECENT 256
+#define RECENT 1024
 static struct {
     uint64_t key;
     uint32_t gensum;
@@ -290,19 +290,19 @@ static void *tex_lookup(uint64_t tex0, const struct win *wn)
     uint32_t gensum = 0;
     for (int i = 0; i < np; i++)
         gensum += gs_page_gen[pages[i]] * 2654435761u + pages[i];
-    if (is_paletted(psm))
-        gensum += gs_clut_gen * 40503u;
+    uint64_t clut = is_paletted(psm) ? gs_clut_hash(tex0) : 0; /* the palette by contents */
+    gensum += (uint32_t)clut * 40503u + (uint32_t)(clut >> 32);
     if (frame_no == debug_frame())
         printf("[gpu] lookup tex0 %016llx window %u,%u %ux%u\n", (unsigned long long)tex0, wn->x, wn->y, wn->w,
                wn->h);
-    unsigned ri = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 56) % RECENT;
+    unsigned ri = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 54) % RECENT;
     if (recent[ri].t && recent[ri].key == key && recent[ri].gensum == gensum) {
         gs_hw_stats.tex_hits++;
         tex_touch(recent[ri].t);
         return recent[ri].t->hw;
     }
     uint64_t t0 = now_us();
-    uint64_t content = gs_clut_hash(tex0);
+    uint64_t content = clut;
     for (int i = 0; i < np; i++)
         content = (content ^ hash_page(pages[i])) * 0x100000001b3ull + (uint64_t)i;
     gs_hw_stats.hash_us += now_us() - t0;
