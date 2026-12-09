@@ -13,6 +13,7 @@
  * vertices and textures, so blending and the alpha test see 1.0 where the GS does. */
 #include "gs_gpu.h"
 #include "gs_hw.h"
+#include "vu1_hle.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -516,12 +517,15 @@ static void quad(const struct gpu_vertex *c4) /* corners 0 1 / 2 3 */
     o[3] = c4[1]; o[4] = c4[3]; o[5] = c4[2];
 }
 
+static void mesh_flush(void);
+
 static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                     const struct ctx *cx, uint64_t attr)
 {
     struct gpu_state st;
     if (!map_state(cx, attr, &st))
         return;
+    mesh_flush();
     const struct vtx *v[3] = {a, b, c};
     int nv = kind == 3 ? 3 : kind == 0 ? 1 : 2;
 
@@ -635,8 +639,230 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
     }
 }
 
+static struct gpu_mesh_vertex *mvb;
+static int mcap, mvn;
+/* The mesh draw being built: consecutive batches with the same state and constants join it
+ * (strips through two repeated vertices, which make empty triangles). */
+static struct {
+    int on, prim, first;
+    struct gpu_state st;
+    struct gpu_mesh_unif u;
+} pend;
+
+static void mesh_flush(void)
+{
+    if (!pend.on)
+        return;
+    pend.on = 0;
+    be->mesh_draw(&pend.st, &pend.u, pend.prim, pend.first, mvn - pend.first);
+    gs_hw_stats.meshes++;
+}
+unsigned gs_hw_mesh_clipped; /* triangles cut at the near plane (Z = the buffer's maximum) */
+
+static float dot4(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
+
+static void mesh_lerp(const struct gpu_mesh_vertex *a, const struct gpu_mesh_vertex *b, float f,
+                      struct gpu_mesh_vertex *o)
+{
+    for (int k = 0; k < 4; k++)
+        o->p[k] = a->p[k] + (b->p[k] - a->p[k]) * f;
+    for (int k = 0; k < 3; k++)
+        o->n[k] = a->n[k] + (b->n[k] - a->n[k]) * f;
+    for (int k = 0; k < 2; k++)
+        o->st[k] = a->st[k] + (b->st[k] - a->st[k]) * f;
+}
+
+/* Clip each triangle, in object space (the planes are linear in it), against the game's near
+ * plane (program 0x1a4's clipper, when near is given) and w > 0, into a triangle list at o. The
+ * GPU's own clipping would cut at w = 0 too, but there the log depth (mesh.v.pica) is undefined.
+ * (Z beyond the buffer's maximum is not cut: the GS clamps it, and so does the shader.) Returns
+ * the vertices written. */
+static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, const struct gpu_mesh_unif *u,
+                     const float *near, struct gpu_mesh_vertex *o, int room)
+{
+    int out = 0;
+    for (int i = 0; i + 2 < n; i += kind == 3 ? 3 : 1) {
+        const struct gpu_mesh_vertex *t[3] = {kind == 5 ? &v[0] : &v[i], &v[i + 1], &v[i + 2]};
+        struct gpu_mesh_vertex pa[12], pb[12], *src = pa, *dst = pb;
+        int np = 3;
+        for (int k = 0; k < 3; k++)
+            pa[k] = *t[k];
+        for (int plane = near ? 0 : 1; plane < 2 && np; plane++) {
+            const float *row = plane == 0 ? near : u->pos[3];
+            const float bias = plane == 1 ? 1e-6f : 0.0f;
+            int nd = 0;
+            for (int k = 0; k < np; k++) {
+                const struct gpu_mesh_vertex *p = &src[k], *q = &src[(k + 1) % np];
+                float dp = dot4(row, p->p) - bias, dq = dot4(row, q->p) - bias;
+                if (dp >= 0)
+                    dst[nd++] = *p;
+                if ((dp >= 0) != (dq >= 0))
+                    mesh_lerp(p, q, dp / (dp - dq), &dst[nd++]);
+            }
+            np = nd;
+            struct gpu_mesh_vertex *sw = src;
+            src = dst;
+            dst = sw;
+        }
+        for (int k = 1; k + 1 < np && out + 3 <= room; k++) {
+            o[out++] = src[0];
+            o[out++] = src[k];
+            o[out++] = src[k + 1];
+        }
+        if (np != 3 || out + 3 > room)
+            gs_hw_mesh_clipped++;
+    }
+    return out;
+}
+
+/* A VU1 batch (vu1_hle.c): the GS state its GIF tag draws with, the texture window its
+ * coordinates span, and the shader constants that take its vertices to the top screen. */
+static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
+{
+    int kind = bits(attr, 0, 3);
+    if (kind < 3 || kind > 5 || bits(attr, 8, 1) || !be->mesh_draw) { /* not a triangle kind, or UV */
+        gs_hw_stats.mesh_other++;
+        return;
+    }
+    if (m->n < 3)
+        return;
+    struct gpu_state st;
+    static int mlog = -1;
+    if (mlog < 0)
+        mlog = getenv("GS_HW_MESHLOG") != NULL; /* debug: one line per mesh */
+    static int mskip = -1;
+    if (mskip < 0)
+        mskip = getenv("GS_HW_MESHSKIP") ? atoi(getenv("GS_HW_MESHSKIP")) : 0; /* debug: 1 drop 0x30, 2 drop 0x1a4 */
+    if (mskip && (mskip == 2) == m->has_near)
+        return;
+    if (mlog) {
+        struct vu1_hle_out v0;
+        vu1_hle_vertex(m, 0, &v0);
+        printf("[mesh] f%u kind %d n %d attr %03x frame %llx zbuf %llx test %llx v0 %d,%d z %u w %g near %d\n", frame_no,
+               kind, m->n, (unsigned)attr, (unsigned long long)cx->frame, (unsigned long long)cx->zbuf,
+               (unsigned long long)cx->test, (int)(v0.x - (int)bits(cx->xyoffset, 0, 16)) / 16,
+               (int)(v0.y - (int)bits(cx->xyoffset, 32, 16)) / 16, (unsigned)v0.z, 1.0 / v0.q, m->has_near);
+    }
+    if (!map_state(cx, attr, &st))
+        return;
+    struct gpu_mesh_unif u;
+    memset(&u, 0, sizeof u);
+    if (st.comb != GPU_COMB_COLOR) {
+        uint32_t tw = 1u << bits(cx->tex0, 26, 4), th = 1u << bits(cx->tex0, 30, 4);
+        float ulo = 1e30f, uhi = -1e30f, vlo = 1e30f, vhi = -1e30f;
+        for (int i = 0; i < m->n; i++) {
+            float su = m->st[i][0] * (float)tw, tv = m->st[i][1] * (float)th;
+            ulo = fminf(ulo, su); uhi = fmaxf(uhi, su);
+            vlo = fminf(vlo, tv); vhi = fmaxf(vhi, tv);
+        }
+        if (tw > 1024) tw = 1024;
+        if (th > 1024) th = 1024;
+        struct win wn;
+        if (tw * th <= 512u * 512u) { /* the whole texture: a model's batches then share it (one draw) */
+            wn.x = wn.y = 0;
+            wn.w = tw;
+            wn.h = th;
+        } else {
+            fit(ulo, uhi, tw, st.wrap_s, &wn.x, &wn.w);
+            fit(vlo, vhi, th, st.wrap_t, &wn.y, &wn.h);
+        }
+        st.tex = tex_lookup(cx->tex0, &wn);
+        if (!st.tex)
+            return;
+        if (wn.w != tw)
+            st.wrap_s = 0;
+        if (wn.h != th)
+            st.wrap_t = 0;
+        float ftw = (float)(1u << bits(cx->tex0, 26, 4)), fth = (float)(1u << bits(cx->tex0, 30, 4));
+        u.tex[0] = ftw / (float)wn.w;
+        u.tex[1] = -(float)wn.x / (float)wn.w;
+        u.tex[2] = -fth / (float)wn.h; /* flipped, as gs.v.pica flips t */
+        u.tex[3] = 1.0f + (float)wn.y / (float)wn.h;
+    }
+    if (st.zwrite) /* its Z is not known here */
+        zmax_written = 0xffffffffu;
+
+    /* rows of the batch's matrix: GS window x, y (pixels, offset included), Z, and w */
+    float row[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            row[r][c] = m->m[c][r];
+    float ox = (float)bits(cx->xyoffset, 0, 16) / 16.0f, oy = (float)bits(cx->xyoffset, 32, 16) / 16.0f;
+    const float cx_ = GPU_W / 640.0f / 200.0f, cy_ = GPU_H / 448.0f / 120.0f; /* as gs.v.pica */
+    uint32_t zpsm = bits(cx->zbuf, 24, 4) | 0x30;
+    float zmax = zpsm == 0x30 ? 4294967295.0f : zpsm == 0x31 ? 16777215.0f : 65535.0f;
+    for (int c = 0; c < 4; c++) {
+        u.pos[0][c] = row[3][c] * (1.0f + oy * cy_) - row[1][c] * cy_; /* clip x = w (1 - py / 120) */
+        u.pos[1][c] = row[3][c] * (1.0f + ox * cx_) - row[0][c] * cx_; /* clip y = w (1 - px / 200) */
+        u.pos[2][c] = row[3][c] * zmax - row[2][c];
+        u.pos[3][c] = row[3][c];
+    }
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            u.light[r][c] = m->lc[c][r];
+    for (int c = 0; c < 3; c++) {
+        u.ka[c] = m->a[c];
+        u.kb[c] = m->b[c];
+        u.amb[c] = m->amb[c];
+        u.cmax[c] = m->cmax[c];
+    }
+    u.misc[0] = 1.0f / (zpsm == 0x30 ? 32.0f : zpsm == 0x31 ? 24.0f : 16.0f);
+    u.misc[1] = (float)dbl(m->alpha) / 255.0f;
+    u.misc[2] = 1.0f / 255.0f;
+
+    if (!mvb || mvn + m->n + 2 > mcap) {
+        gs_hw_stats.dropped++;
+        return;
+    }
+    struct gpu_mesh_vertex *o = &mvb[mvn + 2]; /* room for the joining vertices */
+    int inside = 1, count = m->n, prim = kind == 3 ? GPU_PRIM_TRIANGLES : kind == 4 ? GPU_PRIM_STRIP : GPU_PRIM_FAN;
+    for (int i = 0; i < m->n; i++) {
+        memcpy(o[i].p, m->p[i], sizeof o[i].p);
+        memcpy(o[i].n, m->nrm[i], sizeof o[i].n);
+        o[i].st[0] = m->st[i][0];
+        o[i].st[1] = m->st[i][1];
+        if (dot4(u.pos[3], o[i].p) <= 1e-6f || (m->has_near && dot4(m->near, o[i].p) < 0))
+            inside = 0;
+    }
+    if (!inside) { /* rare: cut at the near plane, behind the batch's own vertices */
+        int room = mcap - mvn - 2 - m->n;
+        count = mesh_clip(o, m->n, kind, &u, m->has_near ? m->near : NULL, o + m->n, room);
+        memmove(o, o + m->n, (size_t)count * sizeof *o);
+        prim = GPU_PRIM_TRIANGLES;
+        if (!count)
+            return;
+    }
+    if (vn > batch_first) { /* what is batched draws first */
+        be->draw(&cur, batch_first, vn - batch_first);
+        gs_hw_stats.batches++;
+    }
+    batch_first = vn;
+    memset(&cur, 0xff, sizeof cur);
+    if (pend.on && pend.prim == prim && prim != GPU_PRIM_FAN && !memcmp(&pend.st, &st, sizeof st) &&
+        !memcmp(&pend.u, &u, sizeof u)) {
+        if (prim == GPU_PRIM_STRIP) {
+            mvb[mvn] = mvb[mvn - 1];
+            mvb[mvn + 1] = o[0];
+            mvn += 2;
+        }
+    } else {
+        mesh_flush();
+        pend.on = 1;
+        pend.prim = prim;
+        pend.first = mvn;
+        pend.st = st;
+        pend.u = u;
+    }
+    memmove(&mvb[mvn], o, (size_t)count * sizeof *o);
+    mvn += count;
+    gs_hw_stats.mesh_verts += (unsigned)count;
+    if (prim == GPU_PRIM_FAN)
+        mesh_flush();
+}
+
 static void sync_gpu(void)
 {
+    mesh_flush();
     if (vn > batch_first) {
         be->draw(&cur, batch_first, vn - batch_first);
         gs_hw_stats.batches++;
@@ -650,6 +876,7 @@ static void sync_gpu(void)
 
 void gs_hw_frame(void)
 {
+    mesh_flush();
     if (vn > batch_first) {
         be->draw(&cur, batch_first, vn - batch_first);
         gs_hw_stats.batches++;
@@ -670,6 +897,8 @@ void gs_hw_frame(void)
     be->frame_begin();
     vb = be->vbo(&vcap);
     vn = batch_first = 0;
+    mvb = be->mesh_vbo ? be->mesh_vbo(&mcap) : NULL;
+    mvn = 0;
     memset(&cur, 0xff, sizeof cur);
     zmax_written = 0;
 }
@@ -683,6 +912,9 @@ void gs_hw_init(const struct gpu_backend *backend)
     be->frame_begin();
     vb = be->vbo(&vcap);
     vn = batch_first = 0;
+    mvb = be->mesh_vbo ? be->mesh_vbo(&mcap) : NULL;
+    mvn = 0;
     memset(&cur, 0xff, sizeof cur);
     gs_hw_prim = hw_prim;
+    gs_hw_mesh = hw_mesh;
 }

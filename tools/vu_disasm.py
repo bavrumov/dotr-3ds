@@ -111,8 +111,22 @@ def lower(l, pc):
         return "%s vi%d, vi%d, vi%d" % (name, id_, is_, it)
     if name == "IADDI":
         return "IADDI vi%d, vi%d, %d" % (it, is_, sext(id_, 5))
-    if name in ("MOVE", "MR32", "LQI", "LQD", "SQI", "SQD", "MFIR", "MTIR", "ILWR", "ISWR"):
-        return "%s.%s vi/vf%d, vi/vf%d" % (name, d, it, is_)
+    if name in ("MOVE", "MR32"):
+        return "%s.%s vf%d, vf%d" % (name, d, it, is_)
+    if name == "LQI":
+        return "LQI.%s vf%d, (vi%d++)" % (d, it, is_)
+    if name == "LQD":
+        return "LQD.%s vf%d, (--vi%d)" % (d, it, is_)
+    if name == "SQI":
+        return "SQI.%s vf%d, (vi%d++)" % (d, is_, it)
+    if name == "SQD":
+        return "SQD.%s vf%d, (--vi%d)" % (d, is_, it)
+    if name == "MFIR":
+        return "MFIR.%s vf%d, vi%d" % (d, it, is_)
+    if name == "MTIR":
+        return "MTIR vi%d, vf%d.%s" % (it, is_, "xyzw"[(l >> 21) & 3])
+    if name in ("ILWR", "ISWR"):
+        return "%s.%s vi%d, (vi%d)" % (name, d, it, is_)
     if name in ("DIV", "RSQRT"):
         return "%s Q, vf%d.%s, vf%d.%s" % (name, is_, "xyzw"[(l >> 21) & 3], it, "xyzw"[(l >> 23) & 3])
     if name == "SQRT":

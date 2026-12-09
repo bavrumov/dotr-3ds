@@ -24,7 +24,18 @@ int gs_display_drawn(uint32_t *rgba, int dw, int dh);
 extern int gs_draw;
 
 /* 1: run VU1 microcode (MSCAL) in the interpreter; 0: VU1 work is unpacked but not run. */
+/* 1: skip host -> local transfers that bring what VRAM already holds (see gs.c). */
+extern int gs_upload_skip;
+struct gs_upload_stats {
+    unsigned long long transfers, words, skipped, skipped_words; /* transfers that came in one piece */
+};
+extern struct gs_upload_stats gs_upload_stats;
+
 extern int gs_vu1;
+/* 1: VU1 batches go to the GPU's vertex shader (vu1_hle.c, gs_hw.c); used when gs_vu1 is 0. */
+extern int gs_vu1_hle;
+/* 1: compare the fast path's decoding (vu1_hle.c) with what the interpreter kicks (DOTR_VU1_CHECK). */
+extern int gs_vu1_check;
 
 /* 1: CT32 uploads take the fast path (the generic one stays for checking). */
 extern int gs_fast_uploads;

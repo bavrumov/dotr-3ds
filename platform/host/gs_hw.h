@@ -36,4 +36,8 @@ uint64_t gs_reg_texa(void);
 extern void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                           const struct ctx *cx, uint64_t attr);
 
+/* VU1 batches (vu1_hle.c) for the GPU's vertex shader; set by gs_hw_init. */
+struct vu1_mesh;
+extern void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
+
 #endif

@@ -43,7 +43,7 @@ LDFLAGS := $(ARCH) -specs=3dsx.specs -g -Wl,--gc-sections -L$(CTRULIB)/lib
 
 GAME_C := $(sort $(wildcard $(W2C)/game_*.c))
 OBJS := $(patsubst $(W2C)/%.c,$(OUT)/%.o,$(GAME_C)) \
-	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/gs.o $(OUT)/memcard.o $(OUT)/vu1.o $(OUT)/gs_hw.o $(OUT)/gs_c3d.o $(OUT)/gs_shbin.o $(OUT)/bench3ds.o $(OUT)/wasm-rt-impl.o
+	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/gs.o $(OUT)/memcard.o $(OUT)/vu1.o $(OUT)/vu1_hle.o $(OUT)/gs_hw.o $(OUT)/gs_c3d.o $(OUT)/gs_shbin.o $(OUT)/bench3ds.o $(OUT)/wasm-rt-impl.o
 
 # Homebrew Launcher icon: icon/local.png if present (gitignored; make it with tools/make-icon.sh
 # from your own image), otherwise the original placeholder icon/default.png.
@@ -65,9 +65,10 @@ $(OUT)/$(TARGET).elf: $(OBJS)
 $(OUT)/game_%.o: $(W2C)/game_%.c $(W2C)/game-impl.h | $(OUT)
 	$(CC) $(CFLAGS) -w -c $< -o $@
 
-# The GS vertex shader, assembled and embedded (gs_shbin, gs_shbin_size).
-$(OUT)/gs_shbin.o $(OUT)/gs_shbin.h: shaders/gs.v.pica | $(OUT)
-	$(PICASSO) -o $(OUT)/gs.shbin $<
+# The GS vertex shaders, assembled and embedded (gs_shbin, gs_shbin_size): DVLE 0 is gs.v.pica
+# (2D), DVLE 1 mesh.v.pica (VU1 batches).
+$(OUT)/gs_shbin.o $(OUT)/gs_shbin.h: shaders/gs.v.pica shaders/mesh.v.pica | $(OUT)
+	$(PICASSO) -o $(OUT)/gs.shbin shaders/gs.v.pica shaders/mesh.v.pica
 	cd $(OUT) && $(BIN2S) -a 4 -H gs_shbin.h gs.shbin > gs_shbin.s
 	$(CC) $(ARCH) -c $(OUT)/gs_shbin.s -o $(OUT)/gs_shbin.o
 

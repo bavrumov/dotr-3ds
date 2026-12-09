@@ -37,6 +37,31 @@ struct gpu_state {
     uint8_t zwrite, cwrite, pad[2];
 };
 
+/* 3D meshes (VU1 batches decoded by vu1_hle.c): object-space vertices that the GPU's vertex
+ * shader transforms, lights and clips (3ds/shaders/mesh.v.pica; gs_sim.c's mesh_shade is the
+ * same arithmetic). */
+struct gpu_mesh_vertex {
+    float p[4];  /* position (w = 1, or a skinned vertex's already projected position) */
+    float n[3];  /* normal */
+    float st[2]; /* texture coordinates (S/Q, T/Q of the GS) */
+};
+
+/* Per-draw constants (shader uniforms). Output position: x = pos[0] . p, y = pos[1] . p,
+ * w = pos[3] . p (the top screen's rotated clip space), z = -depth * w with
+ * depth = 1 - log2(1 + max(pos[2] . p / w, 0)) * misc[0], as gs_hw.c's zmap gives 2D vertices
+ * (pos[2] . p / w is the GS Z's distance below the buffer's maximum).
+ * Colour: n' = light . n; rgb = floor(min(max(n' * ka, 0) * kb + amb, cmax)) * misc[2]; a = misc[1].
+ * Texture: s' = s * tex[0] + tex[1], t' = t * tex[2] + tex[3]. */
+struct gpu_mesh_unif {
+    float pos[4][4];
+    float light[3][4];
+    float ka[4], kb[4], amb[4], cmax[4];
+    float tex[4];
+    float misc[4];
+};
+
+enum { GPU_PRIM_TRIANGLES, GPU_PRIM_STRIP, GPU_PRIM_FAN };
+
 struct gpu_backend {
     /* A w x h texture (powers of two, 8..1024); NULL when out of memory. */
     void *(*tex_create)(int w, int h, int fmt);
@@ -50,6 +75,9 @@ struct gpu_backend {
     void (*frame_end)(void);
     /* Run every draw issued so far and wait for it, so the textures they used can be freed. */
     void (*sync)(void);
+    /* 3D meshes: their own vertex buffer (per frame, like vbo) and draw */
+    struct gpu_mesh_vertex *(*mesh_vbo)(int *cap);
+    void (*mesh_draw)(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count);
 };
 
 /* Route the GS's primitives to be (gs_hw_prim). */
@@ -59,6 +87,7 @@ void gs_hw_frame(void);
 
 struct gs_hw_stats {
     unsigned batches, verts, dropped, offscreen, fog, rtt_skipped;
+    unsigned meshes, mesh_verts, mesh_other; /* 3D mesh draws, their vertices, meshes not drawn (kind) */
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;
     unsigned tex_live, tex_bytes, frame_tex_max; /* bytes; most drawn with in one frame */
     unsigned syncs;

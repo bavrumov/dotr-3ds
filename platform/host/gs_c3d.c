@@ -27,7 +27,16 @@
 
 static C3D_RenderTarget *target;
 static DVLB_s *dvlb;
-static shaderProgram_s prog;
+static shaderProgram_s prog, mprog; /* gs.v.pica (2D, screen-space vertices), mesh.v.pica (VU1 batches) */
+static C3D_AttrInfo attr2d, attrmesh;
+static C3D_BufInfo buf2d, bufmesh;
+static int bound = -1; /* 0: the 2D program is bound, 1: the mesh program */
+static struct {
+    int pos, light, ka, kb, amb, cmax, ktex, misc;
+} mu; /* mesh.v.pica's uniform registers */
+#define MCAP 30000
+static struct gpu_mesh_vertex *mvbo;
+static int mvbo_hi;
 static struct gpu_vertex *vbo;
 static u64 wait_ticks; /* CPU time spent waiting for the GPU or vsync */
 static int vbo_hi; /* vertices written this frame (flushed before the GPU reads them) */
@@ -48,6 +57,18 @@ static void flush_vbo(void)
 {
     if (vbo_hi)
         GSPGPU_FlushDataCache(vbo, (u32)vbo_hi * sizeof *vbo);
+    if (mvbo_hi)
+        GSPGPU_FlushDataCache(mvbo, (u32)mvbo_hi * sizeof *mvbo);
+}
+
+static void bind_program(int which)
+{
+    if (bound == which)
+        return;
+    bound = which;
+    C3D_BindProgram(which ? &mprog : &prog);
+    C3D_SetAttrInfo(which ? &attrmesh : &attr2d);
+    C3D_SetBufInfo(which ? &bufmesh : &buf2d);
 }
 
 static void *tex_create(int w, int h, int fmt)
@@ -132,7 +153,7 @@ static const GPU_BLENDFACTOR factors[8] = {GPU_ZERO, GPU_ONE, GPU_SRC_ALPHA, GPU
                                            GPU_ONE_MINUS_CONSTANT_ALPHA};
 static const GPU_BLENDEQUATION eqs[3] = {GPU_BLEND_ADD, GPU_BLEND_SUBTRACT, GPU_BLEND_REVERSE_SUBTRACT};
 
-static void draw(const struct gpu_state *st, int first, int count)
+static void apply_state(const struct gpu_state *st)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
@@ -177,9 +198,50 @@ static void draw(const struct gpu_state *st, int first, int count)
     C3D_AlphaTest(st->afunc != GPU_T_ALWAYS, tests[st->afunc], st->aref);
     C3D_DepthTest(true, tests[st->zfunc],
                   (GPU_WRITEMASK)((st->cwrite ? GPU_WRITE_COLOR : 0) | (st->zwrite ? GPU_WRITE_DEPTH : 0)));
+}
+
+static void draw(const struct gpu_state *st, int first, int count)
+{
+    bind_program(0);
+    apply_state(st);
     C3D_DrawArrays(GPU_TRIANGLES, first, count);
     if (first + count > vbo_hi)
         vbo_hi = first + count;
+}
+
+static struct gpu_mesh_vertex *get_mesh_vbo(int *cap)
+{
+    *cap = MCAP;
+    return mvbo;
+}
+
+static void unif(int loc, const float *v)
+{
+    C3D_FVec *o = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, loc, 1);
+    o->x = v[0];
+    o->y = v[1];
+    o->z = v[2];
+    o->w = v[3];
+}
+
+static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count)
+{
+    bind_program(1);
+    apply_state(st);
+    for (int i = 0; i < 4; i++)
+        unif(mu.pos + i, u->pos[i]);
+    for (int i = 0; i < 3; i++)
+        unif(mu.light + i, u->light[i]);
+    unif(mu.ka, u->ka);
+    unif(mu.kb, u->kb);
+    unif(mu.amb, u->amb);
+    unif(mu.cmax, u->cmax);
+    unif(mu.ktex, u->tex);
+    unif(mu.misc, u->misc);
+    C3D_DrawArrays(prim == GPU_PRIM_STRIP ? GPU_TRIANGLE_STRIP : prim == GPU_PRIM_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES,
+                   first, count);
+    if (first + count > mvbo_hi)
+        mvbo_hi = first + count;
 }
 
 static void sync(void) { barrier(); }
@@ -235,6 +297,7 @@ static void frame_begin(void)
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000ff, 0);
     C3D_FrameDrawOn(target);
     vbo_hi = 0;
+    mvbo_hi = 0;
 }
 
 static void frame_end(void)
@@ -248,7 +311,7 @@ static void frame_end(void)
 }
 
 static const struct gpu_backend backend = {tex_create, tex_strip, tex_done, tex_delete, get_vbo,
-                                           draw, frame_begin, frame_end, sync};
+                                           draw, frame_begin, frame_end, sync, get_mesh_vbo, mesh_draw};
 
 const struct gpu_backend *gs_c3d_backend(void)
 {
@@ -258,16 +321,32 @@ const struct gpu_backend *gs_c3d_backend(void)
     dvlb = DVLB_ParseFile((u32 *)gs_shbin, gs_shbin_size);
     shaderProgramInit(&prog);
     shaderProgramSetVsh(&prog, &dvlb->DVLE[0]);
-    C3D_BindProgram(&prog);
-    C3D_AttrInfo *ai = C3D_GetAttrInfo();
-    AttrInfo_Init(ai);
-    AttrInfo_AddLoader(ai, 0, GPU_FLOAT, 4);         /* x, y, z, w */
-    AttrInfo_AddLoader(ai, 1, GPU_FLOAT, 2);         /* s, t */
-    AttrInfo_AddLoader(ai, 2, GPU_UNSIGNED_BYTE, 4); /* rgba */
+    shaderProgramInit(&mprog);
+    shaderProgramSetVsh(&mprog, &dvlb->DVLE[1]);
+    shaderInstance_s *msh = mprog.vertexShader;
+    mu.pos = shaderInstanceGetUniformLocation(msh, "pos");
+    mu.light = shaderInstanceGetUniformLocation(msh, "light");
+    mu.ka = shaderInstanceGetUniformLocation(msh, "ka");
+    mu.kb = shaderInstanceGetUniformLocation(msh, "kb");
+    mu.amb = shaderInstanceGetUniformLocation(msh, "amb");
+    mu.cmax = shaderInstanceGetUniformLocation(msh, "cmax");
+    mu.ktex = shaderInstanceGetUniformLocation(msh, "ktex");
+    mu.misc = shaderInstanceGetUniformLocation(msh, "misc");
+    AttrInfo_Init(&attr2d);
+    AttrInfo_AddLoader(&attr2d, 0, GPU_FLOAT, 4);         /* x, y, z, w */
+    AttrInfo_AddLoader(&attr2d, 1, GPU_FLOAT, 2);         /* s, t */
+    AttrInfo_AddLoader(&attr2d, 2, GPU_UNSIGNED_BYTE, 4); /* rgba */
+    AttrInfo_Init(&attrmesh);
+    AttrInfo_AddLoader(&attrmesh, 0, GPU_FLOAT, 4); /* position */
+    AttrInfo_AddLoader(&attrmesh, 1, GPU_FLOAT, 3); /* normal */
+    AttrInfo_AddLoader(&attrmesh, 2, GPU_FLOAT, 2); /* s, t */
     vbo = linearAlloc(VCAP * sizeof *vbo);
-    C3D_BufInfo *bi = C3D_GetBufInfo();
-    BufInfo_Init(bi);
-    BufInfo_Add(bi, vbo, sizeof *vbo, 3, 0x210);
+    mvbo = linearAlloc(MCAP * sizeof *mvbo);
+    BufInfo_Init(&buf2d);
+    BufInfo_Add(&buf2d, vbo, sizeof *vbo, 3, 0x210);
+    BufInfo_Init(&bufmesh);
+    BufInfo_Add(&bufmesh, mvbo, sizeof *mvbo, 3, 0x210);
+    bind_program(0);
     C3D_CullFace(GPU_CULL_NONE);
     return &backend;
 }

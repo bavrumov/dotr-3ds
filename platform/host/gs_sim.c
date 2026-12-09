@@ -245,6 +245,117 @@ static void draw(const struct gpu_state *st, int first, int count)
         triangle(st, &vbo[i]);
 }
 
+/* ---- 3D meshes: mesh.v.pica's arithmetic, then the GPU's clipping and rasterizing ---- */
+
+static struct gpu_mesh_vertex mvbo[60000];
+
+static struct gpu_mesh_vertex *get_mesh_vbo(int *cap)
+{
+    *cap = (int)(sizeof mvbo / sizeof mvbo[0]);
+    return mvbo;
+}
+
+struct clipv {
+    float c[4];  /* clip x, y, z, w */
+    float tc[2]; /* texture coordinates as the shader outputs them (t flipped) */
+    float col[4];
+};
+
+static float dp4(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
+static float dp3(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+/* mesh.v.pica, line for line */
+static void mesh_shade(const struct gpu_mesh_unif *u, const struct gpu_mesh_vertex *v, struct clipv *o)
+{
+    float x = dp4(u->pos[0], v->p), y = dp4(u->pos[1], v->p), zu = dp4(u->pos[2], v->p), w = dp4(u->pos[3], v->p);
+    float t = zu * (1.0f / w);
+    if (t < 0)
+        t = 0;
+    float neg_d = log2f(1.0f + t) * u->misc[0] - 1.0f;
+    o->c[0] = x;
+    o->c[1] = y;
+    o->c[2] = neg_d * w;
+    o->c[3] = w;
+    for (int k = 0; k < 3; k++) {
+        float l = dp3(u->light[k], v->n) * u->ka[k];
+        if (l < 0)
+            l = 0;
+        l = l * u->kb[k] + u->amb[k];
+        if (l > u->cmax[k])
+            l = u->cmax[k];
+        o->col[k] = floorf(l) * u->misc[2];
+    }
+    o->col[3] = u->misc[1];
+    o->tc[0] = v->st[0] * u->tex[0] + u->tex[1];
+    o->tc[1] = v->st[1] * u->tex[2] + u->tex[3];
+}
+
+static void lerpv(const struct clipv *a, const struct clipv *b, float f, struct clipv *o)
+{
+    for (int k = 0; k < 4; k++) {
+        o->c[k] = a->c[k] + (b->c[k] - a->c[k]) * f;
+        o->col[k] = a->col[k] + (b->col[k] - a->col[k]) * f;
+    }
+    for (int k = 0; k < 2; k++)
+        o->tc[k] = a->tc[k] + (b->tc[k] - a->tc[k]) * f;
+}
+
+static float clamp255(float v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* clip space -> the 2D path's vertex (what gs.v.pica's input would have been) */
+static void to_screen(const struct clipv *c, struct gpu_vertex *o)
+{
+    float w = c->c[3];
+    o->x = (1.0f - c->c[1] / w) * 200.0f;
+    o->y = (1.0f - c->c[0] / w) * 120.0f;
+    o->z = -c->c[2] / w;
+    o->w = w;
+    o->s = c->tc[0];
+    o->t = 1.0f - c->tc[1];
+    for (int k = 0; k < 4; k++)
+        o->rgba[k] = (uint8_t)lroundf(clamp255(c->col[k] * 255.0f));
+}
+
+/* Near-plane clipping (w > 0) in clip space, then the polygon as a fan. */
+static void mesh_triangle(const struct gpu_state *st, const struct clipv *a, const struct clipv *b,
+                          const struct clipv *c)
+{
+    const float eps = 1e-5f;
+    const struct clipv *in[3] = {a, b, c};
+    struct clipv poly[4];
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        const struct clipv *p = in[i], *q = in[(i + 1) % 3];
+        int pin = p->c[3] > eps, qin = q->c[3] > eps;
+        if (pin)
+            poly[n++] = *p;
+        if (pin != qin && n < 4)
+            lerpv(p, q, (eps - p->c[3]) / (q->c[3] - p->c[3]), &poly[n++]);
+    }
+    for (int i = 1; i + 1 < n; i++) {
+        struct gpu_vertex v[3];
+        to_screen(&poly[0], &v[0]);
+        to_screen(&poly[i], &v[1]);
+        to_screen(&poly[i + 1], &v[2]);
+        triangle(st, v);
+    }
+}
+
+static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count)
+{
+    static struct clipv cv[4096];
+    if (count > 4096)
+        count = 4096;
+    for (int i = 0; i < count; i++)
+        mesh_shade(u, &mvbo[first + i], &cv[i]);
+    for (int i = 0; i + 2 < count; i += prim == GPU_PRIM_TRIANGLES ? 3 : 1) {
+        if (prim == GPU_PRIM_FAN)
+            mesh_triangle(st, &cv[0], &cv[i + 1], &cv[i + 2]);
+        else
+            mesh_triangle(st, &cv[i], &cv[i + 1], &cv[i + 2]);
+    }
+}
+
 static void frame_begin(void)
 {
     for (int i = 0; i < GPU_W * GPU_H; i++) {
@@ -256,7 +367,7 @@ static void frame_begin(void)
 static void frame_end(void) { memcpy(shown, color, sizeof shown); }
 
 static const struct gpu_backend backend = {tex_create, tex_strip, tex_done, tex_delete, get_vbo,
-                                           draw, frame_begin, frame_end, NULL};
+                                           draw, frame_begin, frame_end, NULL, get_mesh_vbo, mesh_draw};
 
 const struct gpu_backend *gs_sim_backend(void) { return &backend; }
 const uint32_t *gs_sim_pixels(void) { return shown; }

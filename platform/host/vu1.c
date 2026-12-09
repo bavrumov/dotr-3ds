@@ -38,6 +38,7 @@ static struct {
     uint32_t i;
     uint32_t q, q_next;
     uint64_t q_ready;
+    int q_div_in_pair; /* the lower half of this pair started a DIV: its upper reads the older Q */
     uint32_t p, p_next;
     uint64_t p_ready;
     uint32_t mac, status, clip; /* visible values */
@@ -72,8 +73,10 @@ static void flags_commit(void)
 
 static void flags_push(int kind, uint32_t mac, uint32_t stat, uint32_t clip)
 {
+    flags_commit();
     if (flag_n == FLAGQ) { /* deeper than the pipeline can be: retire the oldest now */
-        vu.cycle = flagq[flag_head].at;
+        if (flagq[flag_head].at > vu.cycle) /* never backwards: Q and P timing read the cycle */
+            vu.cycle = flagq[flag_head].at;
         flags_commit();
     }
     struct fw *f = &flagq[(flag_head + flag_n) % FLAGQ];
@@ -101,6 +104,8 @@ static uint32_t clip_latest(void)
  * triangle strips takes the previous vertex's 1/w). A newer DIV only replaces Q when it finishes. */
 static void q_wait(void)
 {
+    if (vu.q_div_in_pair)
+        return;
     if (vu.q_ready > vu.cycle)
         vu.cycle = vu.q_ready;
 }
@@ -567,6 +572,7 @@ static int lower(uint32_t l, int pc, void (*kick)(uint32_t))
             vu.status = (vu.status & ~0x30u) | st | (st << 6);
             vu.q_next = result(r, 0, &(uint32_t){0});
             vu.q_ready = vu.cycle + (idx == 0x3a ? 13 : 7);
+            vu.q_div_in_pair = 1;
             break;
         }
         case 0x3b: /* WAITQ */
@@ -656,7 +662,9 @@ static int lower(uint32_t l, int pc, void (*kick)(uint32_t))
     case 0x10: flags_commit(); set_vi(1, (vu.clip & 0xffffff) == (l & 0xffffff)); break;           /* FCEQ */
     case 0x11: /* FCSET */
         while (flag_n) { /* settle the pipeline first */
-            vu.cycle = flagq[(flag_head + flag_n - 1) % FLAGQ].at;
+            uint64_t at = flagq[(flag_head + flag_n - 1) % FLAGQ].at;
+            if (at > vu.cycle)
+                vu.cycle = at;
             flags_commit();
         }
         vu.clip = l & 0xffffff;
@@ -700,11 +708,21 @@ static int lower(uint32_t l, int pc, void (*kick)(uint32_t))
 /* ---- the run loop ------------------------------------------------------------------------------ */
 #define NPROG 64
 static struct { int pc; unsigned runs; unsigned long long pairs; } prog[NPROG];
+static unsigned long long pc_hist[2048]; /* debug: pairs executed per address (DOTR_VU1_PCHIST) */
 
 void vu1_report(void)
 {
+    const char *h = getenv("DOTR_VU1_PCHIST");
+    FILE *f = h ? fopen(h, "w") : NULL;
+    if (f) {
+        for (int k = 0; k < 2048; k++)
+            if (pc_hist[k])
+                fprintf(f, "%04x %llu\n", (unsigned)k, pc_hist[k]);
+        fclose(f);
+    }
     for (int k = 0; k < NPROG && prog[k].runs; k++)
-        printf("[vu1] program %04x: %u runs, %llu pairs (%.0f a run)\n", (unsigned)prog[k].pc, prog[k].runs,
+        printf("[vu1] program %s%04x: %u runs, %llu pairs (%.0f a run)\n", prog[k].pc & 0x1000 ? "0 -> " : "",
+               (unsigned)prog[k].pc & 0x7ff, prog[k].runs,
                prog[k].pairs, (double)prog[k].pairs / prog[k].runs);
 }
 
@@ -715,7 +733,9 @@ void vu1_run(int start, void (*kick)(uint32_t))
     int pc = vu.pc, branch = -1, ending = 0;
     unsigned long long n = 0;
     int k = 0;
-    while (k < NPROG && prog[k].runs && prog[k].pc != pc)
+    /* key: the entry point, or for the dispatcher at 0 the program it jumps to (ILW.x vi1, 0(vi0)) */
+    int key = pc == 0 ? 0x1000 | (int)(MEMQ(0)[0] & 0x7ff) : pc;
+    while (k < NPROG && prog[k].runs && prog[k].pc != key)
         k++;
     static long trace_run = -2;
     if (trace_run == -2) {
@@ -730,11 +750,13 @@ void vu1_run(int start, void (*kick)(uint32_t))
     const uint32_t *code = (const uint32_t *)vu1_micro;
     for (;;) {
         uint32_t l = code[pc * 2], u = code[pc * 2 + 1];
+        pc_hist[pc]++;
         if (vu1_trace)
             printf("[vu1] %04x: %08x %08x\n", (unsigned)pc, (unsigned)u, (unsigned)l);
         vu.cycle++;
         n++;
         lw.reg = -1;
+        vu.q_div_in_pair = 0;
         int target = -1;
         pair_stall(l, u, (int)(u >> 31));
         if (u >> 31) { /* I bit: the lower word is a constant for I, loaded after the upper op */
@@ -788,7 +810,7 @@ void vu1_run(int start, void (*kick)(uint32_t))
     vu1_programs++;
     vu1_pairs += (unsigned)n;
     if (k < NPROG) {
-        prog[k].pc = start >= 0 ? start : -1;
+        prog[k].pc = key;
         prog[k].runs++;
         prog[k].pairs += n;
     }

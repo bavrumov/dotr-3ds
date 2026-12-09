@@ -7,6 +7,7 @@
 #include "game.h"
 #include "gs.h"
 #include "vu1.h"
+#include "vu1_hle.h"
 #include "gs_gpu.h"
 #include "iso.h"
 #include "memcard.h"
@@ -240,6 +241,11 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 static void gs_report(void)
 {
     vu1_report();
+    printf("[gs] uploads: %llu transfers, %.1f MB; skipped as identical: %llu (%.1f MB)\n",
+           gs_upload_stats.transfers, (double)gs_upload_stats.words * 4 / 1048576.0, gs_upload_stats.skipped,
+           (double)gs_upload_stats.skipped_words * 4 / 1048576.0);
+    if (gs_vu1_check)
+        vu1_hle_check_report();
     {
         extern unsigned gs_unpack_kinds[64][4];
         static const char *fmt[16] = {"S-32", "S-16", "S-8", "?", "V2-32", "V2-16", "V2-8", "?",
@@ -274,6 +280,10 @@ static void gs_report(void)
                "(%u reads of them skipped), fog %u, mid-frame syncs %u\n",
                h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
                h->rtt_skipped, h->fog, h->syncs);
+        printf("[gpu] meshes: %u draws, %u vertices (%.0f and %.0f a frame), %u not drawn; VU1 batches %u, "
+               "%u not decoded\n",
+               h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
+               vu1_hle_batches, vu1_hle_unknown);
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
@@ -890,6 +900,12 @@ static int run(int argc, char **argv)
     gs_init();
     if (getenv("DOTR_SLOW_UPLOADS")) /* debug: the generic per-pixel upload path */
         gs_fast_uploads = 0;
+    if (getenv("DOTR_VU1_CHECK")) /* compare the VU1 fast path's decoding with the interpreter */
+        gs_vu1_check = 1;
+    if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
+        gs_vu1 = 0;
+        gs_vu1_hle = 1;
+    }
 #ifdef __3DS__
     gs_poll_hook = poll_keys;
     gpu_on = 1;

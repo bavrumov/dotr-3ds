@@ -4,6 +4,7 @@
 #include "gs_hw.h"
 #include "segmem.h"
 #include "vu1.h"
+#include "vu1_hle.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,9 +16,11 @@ int gs_trace;
 int gs_draw = 1;
 int gs_fast_uploads = 1;
 #ifdef __3DS__
-int gs_vu1 = 0; /* the interpreter is far too slow for the ARM11; the per-program replacements will run here */
+int gs_vu1 = 0; /* the interpreter is far too slow for the ARM11 */
+int gs_vu1_hle = 1;
 #else
 int gs_vu1 = 1;
+int gs_vu1_hle = 0;
 #endif
 int gs_dbg_notex1; /* debug: VU1 triangles untextured (DOTR_NOTEX1) */
 int gs_dbg_noz1;   /* debug: VU1 triangles without the depth test (DOTR_NOZ1) */
@@ -31,6 +34,7 @@ static uint32_t vram[1 << 20];
 const uint32_t *gs_vram_words = vram;
 uint32_t gs_page_gen[512];
 uint32_t gs_clut_gen;
+void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                    const struct ctx *cx, uint64_t attr);
 #define VRAM16 ((uint16_t *)vram)
@@ -425,7 +429,7 @@ static void trx_t4(const uint32_t *q, int words)
              dirty |= *d ^ nv; *d = nv;)
 }
 
-static void trx_data(const uint32_t *q, int words)
+static void trx_write(const uint32_t *q, int words)
 {
     if (!trx.active)
         return;
@@ -451,6 +455,71 @@ static void trx_data(const uint32_t *q, int words)
         trx.active = 0;
 }
 
+/* Identical uploads: the game sends many textures again every frame. A host -> local transfer
+ * whose data comes in one piece (all of them, in play) is hashed first; when the same transfer
+ * (destination, position, size) brings the same data and no page it covers has changed since it
+ * was written, VRAM already holds it and the write is skipped. Page generations move with every
+ * content change (uploads and local copies), so a skip never leaves stale texels. */
+int gs_upload_skip = 1;
+struct gs_upload_stats gs_upload_stats;
+static uint64_t trx_key[3]; /* BITBLTBUF (destination), TRXPOS, TRXREG of the current transfer */
+static uint32_t trx_need;   /* its size in words */
+#define UPC 1024
+static struct {
+    uint64_t key[3];
+    uint32_t h1, h2, gens;
+} upc[UPC];
+
+/* A checksum of the generations of the pages the current transfer covers. */
+static uint32_t trx_gens(void)
+{
+    uint32_t pw = 64, ph = 32;
+    switch (trx.psm) {
+    case 0x02: case 0x0a: case 0x32: case 0x3a: ph = 64; break; /* 16-bit */
+    case 0x13: pw = 128; ph = 64; break;                      /* T8 */
+    case 0x14: pw = 128; ph = 128; break;                     /* T4 */
+    default: break;
+    }
+    uint32_t ppr = trx.bw * 64 / pw;
+    if (!ppr)
+        ppr = 1;
+    uint32_t sum = 0x811c9dc5u;
+    for (uint32_t py = trx.y0 / ph; py <= (trx.y0 + trx.h - 1) / ph; py++)
+        for (uint32_t px = trx.x0 / pw; px <= (trx.x0 + trx.w - 1) / pw; px++)
+            sum = (sum ^ gs_page_gen[(trx.bp / 32 + py * ppr + px) & 511]) * 0x01000193u;
+    return sum;
+}
+
+static void trx_data(const uint32_t *q, int words)
+{
+    if (!gs_upload_skip || !trx.active || trx.x || trx.y || !trx_need || (uint32_t)words < trx_need) {
+        trx_write(q, words);
+        return;
+    }
+    uint32_t h1 = 0x811c9dc5u, h2 = 0;
+    for (uint32_t i = 0; i < trx_need; i++) {
+        uint32_t w = q[i];
+        h1 = (h1 ^ w) * 0x01000193u;
+        h2 = ((h2 << 5) | (h2 >> 27)) + w * 0x9e3779b1u;
+    }
+    uint32_t slot = (uint32_t)(((trx_key[0] ^ trx_key[1] * 31u ^ trx_key[2] * 131u) * 0x9e3779b97f4a7c15ull) >> 54) &
+                    (UPC - 1);
+    gs_upload_stats.transfers++;
+    gs_upload_stats.words += trx_need;
+    if (!memcmp(upc[slot].key, trx_key, sizeof trx_key) && upc[slot].h1 == h1 && upc[slot].h2 == h2 &&
+        upc[slot].gens == trx_gens()) {
+        trx.active = 0; /* VRAM already holds it */
+        gs_upload_stats.skipped++;
+        gs_upload_stats.skipped_words += trx_need;
+        return;
+    }
+    trx_write(q, words);
+    memcpy(upc[slot].key, trx_key, sizeof trx_key);
+    upc[slot].h1 = h1;
+    upc[slot].h2 = h2;
+    upc[slot].gens = trx_gens();
+}
+
 static void trx_start(uint32_t dir)
 {
     uint32_t w = bits(r.trxreg, 0, 12), h = bits(r.trxreg, 32, 12);
@@ -469,6 +538,10 @@ static void trx_start(uint32_t dir)
         trx.x = trx.y = 0;
         trx.acc = 0;
         trx.acc_bits = 0;
+        trx_need = (uint32_t)(((uint64_t)w * h * (uint64_t)psm_bits(trx.psm) + 31) / 32);
+        trx_key[0] = r.bitbltbuf >> 32;
+        trx_key[1] = r.trxpos;
+        trx_key[2] = r.trxreg;
     } else if (dir == 2) { /* local -> local */
         uint32_t sbp = bits(r.bitbltbuf, 0, 14), sbw = bits(r.bitbltbuf, 16, 6), spsm = bits(r.bitbltbuf, 24, 6);
         uint32_t dbp = bits(r.bitbltbuf, 32, 14), dbw = bits(r.bitbltbuf, 48, 6), dpsm = bits(r.bitbltbuf, 56, 6);
@@ -1105,8 +1178,12 @@ static struct {
     uint32_t buf[1024 + 8];
 } vif;
 
+int gs_vu1_check;
+
 static void xgkick(uint32_t a)
 {
+    if (gs_vu1_check)
+        vu1_hle_check_kick(a);
     path1.open = 0;
     static int env = -1, envz = -1;
     if (env < 0) {
@@ -1136,6 +1213,18 @@ static void xgkick(uint32_t a)
     gs_dbg_noz1 = 0;
 }
 
+/* A batch from the VU1 fast path: its GIF tag sets PRIM as the kicked tag would (PRE). */
+static void gs_mesh(const struct vu1_mesh *m)
+{
+    if (bits(m->tag_lo, 46, 1)) {
+        r.prim = bits(m->tag_lo, 47, 11);
+        vcount = 0;
+    }
+    uint64_t attr = prim_attr();
+    if (gs_draw && gs_hw_mesh)
+        gs_hw_mesh(m, &r.c[bits(attr, 9, 1)], attr);
+}
+
 static void vif_mscal(int pc)
 {
     vu1_top = vif.tops;
@@ -1143,8 +1232,12 @@ static void vif_mscal(int pc)
     vif.dbf ^= 1;
     vif.tops = vif.base + (vif.dbf ? vif.ofst : 0);
     gs_stats.mscal++;
+    if (gs_vu1_check)
+        vu1_hle_check_begin(pc);
     if (gs_vu1)
         vu1_run(pc, xgkick);
+    else if (gs_vu1_hle)
+        vu1_hle_run(pc, gs_mesh);
 }
 
 /* One element of an UNPACK input stream: element k of size bits (32, 16, 8). */
