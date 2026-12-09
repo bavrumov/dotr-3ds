@@ -5,14 +5,19 @@
  * calls through code addresses stored in the game's data), serves the disc from the ISO image,
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
+#include "gs.h"
+#include "gs_gpu.h"
 #include "iso.h"
+#include "memcard.h"
 #include "segmem.h"
+#include "watchdog.h"
 #include "wasm-rt.h"
 
 #include <dirent.h>
 #include <setjmp.h>
 #ifdef __3DS__
 #include <3ds.h>
+#include <malloc.h>
 #include <sys/iosupport.h>
 #else
 #include <execinfo.h>
@@ -192,12 +197,245 @@ u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
     return b;
 }
 
+/* ---- graphics (gs.c): DMA kicks, and frame dumps for checking the renderer ----
+ * --dump DIR writes the displayed frame as DIR/frame_NNNNN.ppm for the frames in --dump-frames
+ * (a list "F,F,..." or "every:N"), with a [gs] line of that frame's counters. */
+static const char *dump_dir;
+static int dump_every;
+#define DUMP_MAX 64
+static int dump_list[DUMP_MAX], dump_count;
+static uint32_t *dump_px; /* 640 x 512, allocated on first dump */
+static int trace_frame = -1; /* --gs-trace F: print frame F's primitives */
+
+/* GPU translation on (gs_hw.c): always on the 3DS (citro3D); on macOS with --gpu-sim, which draws
+ * through a model of the 3DS pipeline instead of the reference GS. */
+static int gpu_on;
+static uint32_t peek_addr; /* --peek ADDR: print that PS2 byte every 1000 frames (debugging) */
+static int no_draw; /* --no-draw: rasterize only the frames --dump-frames asks for */
+#ifdef __3DS__
+float gs_c3d_gpu_ms(void);
+void gs_c3d_screenshot(void);
+void gs_c3d_queue_state(unsigned *num, unsigned *cur, unsigned *last);
+void gs_c3d_queue_dump(char *buf, unsigned size);
+int gs_c3d_queue_kick(void);
+unsigned gs_c3d_wait_us(void);
+static double gpu_ms_sum, gpu_ms_max;
+#endif
+
+/* GS time per frame, split by whether the frame was rasterized. */
+static u32 gs_us_frame;
+static u64 gs_us_draw, gs_us_nodraw;
+static int gs_frames_draw, gs_frames_nodraw;
+static u32 gs_us_draw_max;
+
+void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
+{
+    (void)env;
+    u64 t0 = host_us();
+    gs_dma(chan, addr, qwc);
+    gs_us_frame += (u32)(host_us() - t0);
+}
+
+static void gs_report(void)
+{
+    if (gs_frames_draw)
+        printf("[gs] %d drawn frames: mean %.1f ms, max %.1f\n", gs_frames_draw,
+               gs_us_draw / 1000.0 / gs_frames_draw, gs_us_draw_max / 1000.0);
+    if (gs_frames_nodraw)
+        printf("[gs] %d undrawn frames: mean %.2f ms\n", gs_frames_nodraw,
+               gs_us_nodraw / 1000.0 / gs_frames_nodraw);
+    if (gpu_on) {
+        const struct gs_hw_stats *h = &gs_hw_stats;
+        int n = gs_frames_draw ? gs_frames_draw : 1;
+        printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u, fog %u, "
+               "mid-frame syncs %u\n",
+               h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
+               h->fog, h->syncs);
+        printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
+               "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
+               h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
+               h->tex_evict, h->tex_fail, h->tex_live, h->tex_bytes / 1024, h->frame_tex_max / 1024);
+#ifdef __3DS__
+        printf("[gpu] GPU drawing time: mean %.2f ms, max %.2f ms\n", gpu_ms_sum / n, gpu_ms_max);
+#endif
+    }
+}
+
+#ifdef __3DS__
+/* Buttons seen held at any sample since the game last read the pad. A drawn frame can take far
+ * longer than a button tap, so sampling only at frame boundaries misses presses; the latch makes
+ * every press last at least one game frame (its release then gives the game its edge). */
+static u32 keys_latch;
+static void poll_keys(void)
+{
+    hidScanInput();
+    keys_latch |= hidKeysHeld();
+}
+#endif
+
+static int dump_wanted(int f)
+{
+    if (!dump_dir)
+        return 0;
+    if (dump_every)
+        return f % dump_every == 0;
+    for (int i = 0; i < dump_count; i++)
+        if (dump_list[i] == f)
+            return 1;
+    return 0;
+}
+
+static void dump_frame(int f)
+{
+    const struct gs_stats *s = &gs_stats;
+    printf("[gs] frame %d: kicks %u tags %u direct %u qw, image %u qw, unpack %u mscal %u mpg %u, "
+           "giftags %u, prims pt %u ln %u tri %u/%u/%u spr %u, px %u, clut %u, fail z %u a %u da %u\n",
+           f, s->kicks, s->tags, s->direct_qw, s->image_qw, s->unpacks, s->mscal, s->mpg, s->giftags,
+           s->prims[0], s->prims[1] + s->prims[2], s->prims[3], s->prims[4], s->prims[5], s->prims[6],
+           s->pixels, s->clut_loads, s->zfail, s->afail, s->datefail);
+    gs_debug();
+#ifndef __3DS__
+    if (gpu_on) {
+        char gpath[1024];
+        snprintf(gpath, sizeof gpath, "%s/frame_%05d_gpu.ppm", dump_dir, f);
+        FILE *g = fopen(gpath, "wb");
+        if (g) {
+            const uint32_t *px = gs_sim_pixels();
+            fprintf(g, "P6\n%d %d\n255\n", GPU_W, GPU_H);
+            for (int i = 0; i < GPU_W * GPU_H; i++) {
+                uint8_t c[3] = {(uint8_t)px[i], (uint8_t)(px[i] >> 8), (uint8_t)(px[i] >> 16)};
+                fwrite(c, 1, 3, g);
+            }
+            fclose(g);
+        }
+        return;
+    }
+#endif
+    int w, h;
+    if (!dump_px && !(dump_px = malloc(640 * 512 * sizeof *dump_px)))
+        return;
+    if (!gs_display(dump_px, &w, &h)) {
+        printf("[gs] frame %d: no display buffer yet\n", f);
+        return;
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/frame_%05d.ppm", dump_dir, f);
+    FILE *out = fopen(path, "wb");
+    if (!out)
+        return;
+    fprintf(out, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint8_t px[3] = {(uint8_t)dump_px[i], (uint8_t)(dump_px[i] >> 8), (uint8_t)(dump_px[i] >> 16)};
+        fwrite(px, 1, 3, out);
+    }
+    fclose(out);
+}
+
+#ifdef __3DS__
+/* Automatic frame skipping: the game's logic advances one step per frame, so a slow drawn frame
+ * slows the whole game. A clock advances 1/60 s per game frame; while the game is behind it, the
+ * next frame's drawing is skipped (the logic and the GS state, transfers and palettes, still run;
+ * the screen keeps the last picture), up to SKIP_MAX in a row so the picture keeps moving. Long
+ * stalls (disc loads) reset the clock instead of being caught up. SELECT+R fast-forwards: the
+ * game runs flat out and one frame in FAST_EVERY is drawn. */
+#define SKIP_MAX 6
+#define FAST_EVERY 15
+static int draw_next_frame(int fast)
+{
+    static u64 clock;
+    static int skipped;
+    u64 t = host_us();
+    clock += FRAME_BUDGET_US;
+    if (!clock || t > clock + 100000 || fast)
+        clock = t;
+    int draw = fast ? skipped + 1 >= FAST_EVERY : t <= clock || skipped >= SKIP_MAX;
+    skipped = draw ? 0 : skipped + 1;
+    return draw;
+}
+#endif
+
+#ifdef __3DS__
+/* A timing line every PERF_EVERY frames, so a crash or a hard power-off still leaves numbers:
+ * mean and worst frame, and where the mean went (game logic, GS translation on the CPU, of it
+ * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
+#define PERF_EVERY 600
+static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n, drawn; } perf;
+static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int drawn)
+{
+    perf.drawn += drawn;
+    static u32 dec_before;
+    perf.total += total_us;
+    perf.gs += gs_us;
+    perf.wait += gs_c3d_wait_us();
+    perf.disc += disc_us;
+    perf.gpu += gpu_ms; /* per frame, so "gpu" is the GPU's share of the mean frame */
+    if (total_us > perf.worst)
+        perf.worst = total_us;
+    if (++perf.n < PERF_EVERY)
+        return;
+    double n = perf.n;
+    u32 dec = gs_hw_stats.decode_us + gs_hw_stats.hash_us;
+    printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, "
+           "disc %.1f; gpu %.1f\n",
+           perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
+           (double)(perf.total - perf.gs - perf.disc) / 1e3 / n, (double)(perf.gs - perf.wait) / 1e3 / n,
+           (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.disc / 1e3 / n, perf.gpu / n);
+    dec_before = dec;
+    memset(&perf, 0, sizeof perf);
+}
+#endif
+
 /* ---- imports: env ---- */
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
     u64 now = host_us();
     int f = (int)frame;
+    WD("host_frame");
+    if (gpu_on) {
+#ifdef __3DS__
+        float g = 0;
+#endif
+        if (gs_draw) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
+            u64 t0 = host_us();
+            gs_hw_frame();
+            gs_us_frame += (u32)(host_us() - t0);
+#ifdef __3DS__
+            g = gs_c3d_gpu_ms();
+            gpu_ms_sum += g;
+            if (g > gpu_ms_max)
+                gpu_ms_max = g;
+#endif
+        }
+#ifdef __3DS__
+        static u64 perf_prev;
+        if (f >= 0 && perf_prev) /* wall time from the last frame mark: game, GS and waits */
+            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, gs_draw);
+        perf_prev = now;
+#endif
+    }
+    if (f >= 0 && dump_wanted(f))
+        dump_frame(f);
+    if (f >= 0) {
+        if (gs_draw) {
+            gs_us_draw += gs_us_frame;
+            gs_frames_draw++;
+            if (gs_us_frame > gs_us_draw_max)
+                gs_us_draw_max = gs_us_frame;
+        } else {
+            gs_us_nodraw += gs_us_frame;
+            gs_frames_nodraw++;
+        }
+    }
+    gs_us_frame = 0;
+    gs_stats_reset();
+    gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
+#ifndef __3DS__
+    {
+        extern int gs_sim_trace;
+        gs_sim_trace = gpu_on && gs_trace;
+    }
+#endif
     if (f >= 0 && f < FRAME_MAX) {
         frame_us[f] = (u32)(now - frame_last);
         frame_mode[f] = (u8)mode;
@@ -208,21 +446,43 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     }
     io_us = io_bytes = 0;
     cur_frame = f + 1;
+    if (no_draw)
+        gs_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
+    if (peek_addr && f % 1000 == 0)
+        printf("[peek] frame %d: 0x%08x = 0x%02x\n", f, (unsigned)peek_addr, *(uint8_t *)dotr_ptr(peek_addr, 1));
 #ifdef __3DS__
-    if (pace_60) {
+    if (pace_60 && !gpu_on) { /* with the GPU on, C3D_FrameBegin holds frames to 60 Hz */
         u64 target = frame_last + FRAME_BUDGET_US;
         u64 t = host_us();
         if (t < target)
             svcSleepThread((s64)(target - t) * 1000);
     }
     hidScanInput();
-    u32 keys = hidKeysHeld();
+    u32 keys = hidKeysHeld() | keys_latch;
+    keys_latch = 0;
+    static u32 keys_before;
+    if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) /* tap the touch screen: save the frame */
+        gs_c3d_screenshot();
+    keys_before = keys;
+    int fast = (keys & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
+    if (fast) /* the fast-forward combination is not passed to the game */
+        keys &= ~(u32)(KEY_SELECT | KEY_R);
+    if (gpu_on)
+        gs_draw = draw_next_frame(fast);
     pad_3ds = pad_from_3ds(keys);
     int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
 #else
     int stop = 0;
 #endif
+#ifdef __3DS__
+    if (f == 200) { /* how much main heap is left once the title is loaded */
+        struct mallinfo mi = mallinfo();
+        printf("[host] heap at frame 200: %u KB in use, %u KB free of %u KB\n", (unsigned)(mi.uordblks / 1024),
+               (unsigned)((envGetHeapSize() - mi.uordblks) / 1024), (unsigned)(envGetHeapSize() / 1024));
+    }
+#endif
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
+    WD("game");
     return (u32)stop;
 }
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
@@ -234,6 +494,33 @@ u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
     memcpy(dotr_ptr(sector, 4), &s, 4);
     memcpy(dotr_ptr(size, 4), &n, 4);
     return 1;
+}
+
+/* libmc commands for the memory card (memcard.c); see host_mc in platform/wasm/platform.h */
+u32 w2c_env_host_mc(struct w2c_env *env, u32 op, u32 port, u32 a, u32 b, u32 c, u32 d)
+{
+    (void)env;
+    (void)d;
+    int r;
+    switch (op) {
+    case 1: r = dotr_mc_present((int)port); break;
+    case 2: r = dotr_mc_open((int)port, (const char *)dotr_ptr(a, 1), (int)b); break;
+    case 3: r = dotr_mc_close((int)a); break;
+    case 4: r = dotr_mc_seek((int)a, (int)b, (int)c); break;
+    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); break;
+    case 6: r = dotr_mc_write((int)a, dotr_ptr(b, c), (int)c); break;
+    case 10: r = dotr_mc_flush((int)a); break;
+    case 11: r = dotr_mc_mkdir((int)port, (const char *)dotr_ptr(a, 1)); break;
+    case 12: r = dotr_mc_chdir((int)port, (const char *)dotr_ptr(a, 1)); break;
+    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); break;
+    default: r = -1; break;
+    }
+    static const char *const names[14] = {0, 0, "open", "close", "seek", "read", "write", 0, 0, 0,
+                                          "flush", "mkdir", "chdir", "getdir"};
+    int named = op == 2 || op >= 11;
+    if (op != 1 && op < 14 && names[op]) /* the save/load steps, in the log */
+        printf("[mc] %s %s-> %d\n", names[op], named ? (const char *)dotr_ptr(a, 1) : "", r);
+    return (u32)r;
 }
 
 u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst, u32 length)
@@ -456,6 +743,8 @@ static void usage(void)
          "  --boot           run the real game flow (start-up, title, menus) instead of a duel\n"
          "  --input SPEC     scripted pad 0 input: F:MASK[/HOLD],... (hex mask, see platform.h)\n"
          "  --seed N         random seed (default 1)\n"
+         "  --dump DIR       write displayed frames to DIR/frame_NNNNN.ppm (see --dump-frames)\n"
+         "  --dump-frames L  frames to dump: F,F,... or every:N (default every:60)\n"
          "  -v / -vv         log platform events / every stub call");
 }
 
@@ -508,6 +797,20 @@ static int run(int argc, char **argv)
         else if (!strcmp(a, "--input") && v) {
             if (!parse_input(argv[++i])) die("bad --input");
         }
+        else if (!strcmp(a, "--dump") && v) dump_dir = argv[++i];
+        else if (!strcmp(a, "--gs-trace") && v) trace_frame = atoi(argv[++i]);
+        else if (!strcmp(a, "--dump-frames") && v) {
+            const char *l = argv[++i];
+            if (!strncmp(l, "every:", 6))
+                dump_every = atoi(l + 6);
+            else
+                for (char *e; *l && dump_count < DUMP_MAX; l = *e ? e + 1 : e)
+                    dump_list[dump_count++] = (int)strtol(l, &e, 10);
+        }
+        else if (!strcmp(a, "--gpu-sim")) gpu_on = 1;
+        else if (!strcmp(a, "--mc") && v) dotr_mc_dir = argv[++i]; /* memory card directory */
+        else if (!strcmp(a, "--peek") && v) peek_addr = (uint32_t)strtoul(argv[++i], NULL, 0); /* debug */
+        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0; /* logic and GS state only, except dumped frames */
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
@@ -516,6 +819,8 @@ static int run(int argc, char **argv)
     }
     if (frames < 0)
         frames = boot ? 3600 : 200000;
+    if (dump_dir && !dump_every && !dump_count)
+        dump_every = 60;
     pace_60 = boot;
     if (!iso && !(iso = find_iso(DOTR_DEFAULT_ISO_DIR)))
         die("no disc image: pass --iso PATH");
@@ -523,6 +828,15 @@ static int run(int argc, char **argv)
         die("cannot open the disc image as ISO9660");
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
+    gs_init();
+#ifdef __3DS__
+    gs_poll_hook = poll_keys;
+    gpu_on = 1;
+    gs_hw_init(gs_c3d_backend());
+#else
+    if (gpu_on)
+        gs_hw_init(gs_sim_backend());
+#endif
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
@@ -541,12 +855,16 @@ static int run(int argc, char **argv)
                                  (u32)verbose);
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
+    gs_report();
     w2c_game_dotr_report(&game);
     printf("[host] module stack: %u KB of %u KB used\n",
            (unsigned)((stack_top - dotr_segmem_stack_low(stack_top - DOTR_WASM_STACK, stack_top)) / 1024),
            (unsigned)(DOTR_WASM_STACK / 1024));
     return result;
 }
+
+const char *volatile wd_where; /* see watchdog.h */
+volatile unsigned wd_tick;
 
 #ifdef __3DS__
 /* The wasm2c functions keep their locals on the native stack (the main thread's is 32 KB by
@@ -555,25 +873,32 @@ u32 __stacksize__ = 0x100000;
 
 /* libctru splits the free app memory evenly between the heap and the linear (GPU) heap when both
  * sizes are 0. On an Old 3DS that leaves under 30 MB for malloc, and the PS2 RAM region alone is
- * 32 MB. The text console only needs linear memory for its framebuffers (about 1.5 MB). */
-u32 __ctru_linear_heap_size = 4u << 20;
+ * 32 MB. Linear memory holds the framebuffers (about 1.5 MB), the GPU textures (a 4 MB cache),
+ * the vertex buffer and citro3D's command buffer. */
+u32 __ctru_linear_heap_size = 8u << 20;
 
 /* 3DS: the log goes to the top screen; the game files come from the SD card (DOTR_DEFAULT_ELF and
  * the .iso in DOTR_DEFAULT_ISO_DIR, sdmc:/3ds/dotr/ unless the build says otherwise). */
 /* Everything written to stdout/stderr also goes to DOTR_LOG on the SD card, so a run can be read
  * back over ftpd (or from an emulator's SD folder) instead of off the screen. */
 #define DOTR_LOG DOTR_SD_DIR "/dotr-headless.log"
+#define DOTR_LOG_PREV DOTR_SD_DIR "/dotr-headless.prev.log"
 static FILE *log_file;
 static devoptab_t tee_out, tee_err;
 static const devoptab_t *console_out, *console_err;
 
 static ssize_t tee_write(const devoptab_t *console, struct _reent *r, void *fd, const char *ptr, size_t len)
 {
+    const char *was = wd_where;
+    WD("log write");
     if (log_file) {
         fwrite(ptr, 1, len, log_file);
         fflush(log_file);
+        fsync(fileno(log_file)); /* commit to the card: a crash shouldn't lose the log's tail */
     }
-    return console->write_r(r, fd, ptr, len);
+    ssize_t n = console->write_r(r, fd, ptr, len);
+    WD(was);
+    return n;
 }
 static ssize_t tee_out_write(struct _reent *r, void *fd, const char *ptr, size_t len)
 {
@@ -584,31 +909,106 @@ static ssize_t tee_err_write(struct _reent *r, void *fd, const char *ptr, size_t
     return tee_write(console_err, r, fd, ptr, len);
 }
 
+/* Hang watchdog: the main thread leaves progress marks (WD in watchdog.h). If they stop for 3 s,
+ * this thread reports the last mark and the GPU queue's counters on the bottom screen and in
+ * watchdog.txt. It writes through the console and the FS service directly, not stdio, in case
+ * the main thread is stuck holding a stdio lock. */
+#define WD_FILE "/3ds/dotr/watchdog.txt"
+static Handle wd_file;
+static u64 wd_off;
+static volatile int wd_quit;
+static Thread wd_thread;
+
+static void wd_say(const char *msg)
+{
+    size_t n = strlen(msg);
+    console_out->write_r(_REENT, NULL, msg, n);
+    if (wd_file) {
+        u32 done;
+        FSFILE_Write(wd_file, &done, wd_off, msg, n, FS_WRITE_FLUSH);
+        wd_off += done;
+    }
+}
+
+static void wd_main(void *arg)
+{
+    (void)arg;
+    unsigned seen = wd_tick, kicks = 0;
+    int still = 0;
+    static char msg[1200];
+    while (!wd_quit) {
+        svcSleepThread(500 * 1000 * 1000LL);
+        unsigned t = wd_tick;
+        if (t != seen) {
+            if (still >= 2)
+                wd_say("[watchdog] running again\n");
+            seen = t;
+            still = 0;
+            continue;
+        }
+        if (++still % 20 == 2) { /* after 1 s, then every 10 s */
+            unsigned num, cur, last;
+            gs_c3d_queue_state(&num, &cur, &last);
+            int n = snprintf(msg, sizeof msg,
+                             "[watchdog] stuck %d s at \"%s\", frame %d; GPU queue: %u queued, %u sent, %u done:",
+                             still / 2, wd_where ? wd_where : "?", cur_frame, num, cur, last);
+            gs_c3d_queue_dump(msg + n, sizeof msg - n - 2);
+            strcat(msg, "\n");
+            wd_say(msg);
+            /* Test: if only the last command's completion is missing, deliver it. If the game
+             * then runs on with the right picture, the interrupt was lost, not the work. */
+            if (gs_c3d_queue_kick()) {
+                snprintf(msg, sizeof msg, "[watchdog] delivered the missing completion (%u so far)\n", ++kicks);
+                wd_say(msg);
+            }
+        }
+    }
+}
+
+static void wd_start(void)
+{
+    FS_Archive sd;
+    if (R_SUCCEEDED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
+        if (R_FAILED(FSUSER_OpenFile(&wd_file, sd, fsMakePath(PATH_ASCII, WD_FILE),
+                                     FS_OPEN_WRITE | FS_OPEN_CREATE, 0)))
+            wd_file = 0;
+        else
+            FSFILE_SetSize(wd_file, 0);
+        FSUSER_CloseArchive(sd);
+    }
+    wd_thread = threadCreate(wd_main, NULL, 16 * 1024, 0x18, -2, false);
+}
+
+static void wd_stop(void)
+{
+    wd_quit = 1;
+    if (wd_thread) {
+        threadJoin(wd_thread, U64_MAX);
+        threadFree(wd_thread);
+    }
+    if (wd_file)
+        FSFILE_Close(wd_file);
+}
+
 int main(int argc, char **argv)
 {
     gfxInitDefault();
-    /* Bottom screen: a fixed controls card (a second text console; no image, no extra memory
-     * beyond the framebuffer the screen already has). Keep in step with docs/controls.md and
-     * pad_from_3ds. Lines stay under the 40 columns. Then the top console takes over stdout. */
-    static PrintConsole bottom, top;
-    consoleInit(GFX_BOTTOM, &bottom);
-    printf("\x1b[1;1H\x1b[33mDotR 3DS - controls\x1b[0m\n\n"
-           " 3DS            PS2\n"
-           " -------------  -----------------\n"
-           " A              Cross   (confirm)\n"
-           " B              Circle\n"
-           " X              Triangle\n"
-           " Y              Square\n"
-           " L / R          L1 / R1\n"
-           " ZL / ZR        L2 / R2 (New 3DS)\n"
-           " D-pad, Circle  D-pad\n"
-           " START          START\n"
-           " SELECT         SELECT\n\n"
-           " \x1b[33mL+R+START\x1b[0m      quit\n"
-           " \x1b[33mhold L\x1b[0m at launch: AI test duel\n\n"
-           " Nothing is drawn yet: the top\n"
-           " screen shows the game's log.\n");
-    consoleInit(GFX_TOP, &top);
+    /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
+     * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
+     * step with docs/controls.md and pad_from_3ds. */
+    static PrintConsole header, bottom;
+    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: the controls, pinned; the log scrolls below */
+    consoleSetWindow(&header, 0, 0, 40, 6);
+    printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
+           "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
+           "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
+           "hold at launch: L=AI duel, R=GPU bench\n"
+           "----------------------------------------");
+    bottom = header;
+    consoleSetWindow(&bottom, 0, 6, 40, 24);
+    consoleSelect(&bottom);
+    remove(DOTR_LOG_PREV); /* keep the previous run's log: a hang needs a relaunch to read it */
+    rename(DOTR_LOG, DOTR_LOG_PREV);
     log_file = fopen(DOTR_LOG, "w");
     console_out = devoptab_list[STD_OUT];
     console_err = devoptab_list[STD_ERR];
@@ -626,14 +1026,35 @@ int main(int argc, char **argv)
            new3ds ? "New 3DS" : "Old 3DS", (unsigned long)(envGetHeapSize() / 1024),
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
+    wd_start();
+    dotr_mc_dir = DOTR_SD_DIR "/mc0"; /* memory card port 0 */
     /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
     hidScanInput();
+    if (hidKeysHeld() & KEY_R) {
+        /* GPU benchmark: needs the PS2 address space (for the GS upload path) and the GS. */
+        void dotr_bench3ds(void);
+        dotr_segmem_init();
+        gs_init();
+        dotr_bench3ds();
+        printf("\n[host] benchmark done. Press START to quit.\n");
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_START)
+                break;
+            gspWaitForVBlank();
+        }
+        if (log_file)
+            fclose(log_file);
+        gfxExit();
+        return 0;
+    }
     int duel_test = (hidKeysHeld() & KEY_L) != 0;
     char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
                          (char *)"0", NULL};
     printf("[host] %s\n", duel_test ? "L held: AI-vs-AI test duel"
                                      : "booting the game; A = cross, B = circle; L+R+START quits");
     int result = duel_test ? run(argc, argv) : run(4, boot_argv);
+    wd_stop();
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {
         hidScanInput();

@@ -13,6 +13,8 @@ DEVKITARM ?= $(DEVKITPRO)/devkitARM
 CTRULIB := $(DEVKITPRO)/libctru
 CC := $(DEVKITARM)/bin/arm-none-eabi-gcc
 3DSXTOOL := $(DEVKITPRO)/tools/bin/3dsxtool
+PICASSO := $(DEVKITPRO)/tools/bin/picasso
+BIN2S := $(DEVKITPRO)/tools/bin/bin2s
 
 ROOT := ../..
 HOSTBUILD ?= $(ROOT)/build
@@ -35,13 +37,13 @@ DEFS := -D__3DS__ -DDOTR_WASM_STACK=$(DOTR_WASM_STACK) -DDOTR_MODULE_SIZE=$(DOTR
 ifeq ($(DOTR_SEG_CHECK),1)
 DEFS += -DDOTR_SEG_CHECK
 endif
-INCS := -Iinclude -I$(W2C) -I$(WASM_RT_INCLUDE) -I$(WASM_RT_SRC) -I$(ROOT)/platform/host -I$(CTRULIB)/include
-CFLAGS := $(ARCH) -O2 -g -std=gnu11 -ffunction-sections -fdata-sections $(DEFS) $(INCS)
+INCS := -Iinclude -I$(OUT) -I$(W2C) -I$(WASM_RT_INCLUDE) -I$(WASM_RT_SRC) -I$(ROOT)/platform/host -I$(CTRULIB)/include
+CFLAGS := $(ARCH) -O2 -g -MMD -MP -std=gnu11 -ffunction-sections -fdata-sections $(DEFS) $(INCS)
 LDFLAGS := $(ARCH) -specs=3dsx.specs -g -Wl,--gc-sections -L$(CTRULIB)/lib
 
 GAME_C := $(sort $(wildcard $(W2C)/game_*.c))
 OBJS := $(patsubst $(W2C)/%.c,$(OUT)/%.o,$(GAME_C)) \
-	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/wasm-rt-impl.o
+	$(OUT)/main.o $(OUT)/iso.o $(OUT)/segmem.o $(OUT)/gs.o $(OUT)/memcard.o $(OUT)/gs_hw.o $(OUT)/gs_c3d.o $(OUT)/gs_shbin.o $(OUT)/bench3ds.o $(OUT)/wasm-rt-impl.o
 
 # Homebrew Launcher icon: icon/local.png if present (gitignored; make it with tools/make-icon.sh
 # from your own image), otherwise the original placeholder icon/default.png.
@@ -58,10 +60,18 @@ $(TARGET).3dsx: $(OUT)/$(TARGET).elf $(OUT)/$(TARGET).smdh
 	$(3DSXTOOL) $< $@ --smdh=$(OUT)/$(TARGET).smdh
 
 $(OUT)/$(TARGET).elf: $(OBJS)
-	$(CC) $(LDFLAGS) $^ -lctru -lm -o $@
+	$(CC) $(LDFLAGS) $^ -lcitro2d -lcitro3d -lctru -lm -o $@
 
 $(OUT)/game_%.o: $(W2C)/game_%.c $(W2C)/game-impl.h | $(OUT)
 	$(CC) $(CFLAGS) -w -c $< -o $@
+
+# The GS vertex shader, assembled and embedded (gs_shbin, gs_shbin_size).
+$(OUT)/gs_shbin.o $(OUT)/gs_shbin.h: shaders/gs.v.pica | $(OUT)
+	$(PICASSO) -o $(OUT)/gs.shbin $<
+	cd $(OUT) && $(BIN2S) -a 4 -H gs_shbin.h gs.shbin > gs_shbin.s
+	$(CC) $(ARCH) -c $(OUT)/gs_shbin.s -o $(OUT)/gs_shbin.o
+
+$(OUT)/gs_c3d.o: $(OUT)/gs_shbin.h
 
 $(OUT)/%.o: $(ROOT)/platform/host/%.c | $(OUT)
 	$(CC) $(CFLAGS) -Wall -Wextra -c $< -o $@
@@ -72,6 +82,8 @@ $(OUT)/wasm-rt-impl.o: $(WASM_RT_SRC)/wasm-rt-impl.c | $(OUT)
 
 $(OUT):
 	mkdir -p $@
+
+-include $(OBJS:.o=.d)
 
 clean:
 	rm -rf $(OUT) $(TARGET).3dsx

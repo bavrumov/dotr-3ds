@@ -47,6 +47,7 @@ void dotr_platform_frame(void)
             if (handlers[i].handler && !handlers[i].dmac && handlers[i].cause == cause)
                 handlers[i].handler(cause);
     dotr_io_frame();
+    dotr_gfx_poll();
 }
 
 /* ---- threads and semaphores (the movie and sound helpers) ---- */
@@ -97,7 +98,6 @@ int func_00186120(int channel)                                 /* sceDmaGetChan:
                                  0x1000c000, 0x1000c400, 0x1000c800, 0x1000d000, 0x1000d400};
     return channel >= 0 && channel < 10 ? base[channel] : 0;
 }
-int func_00185578(int mode, int timeout) { (void)mode; (void)timeout; return 0; } /* sceGsSyncPath: idle */
 
 /* ---- pad (engine.md SzPad_*): a connected digital pad; the host says which buttons are held ---- */
 int func_00192bb8(int port, int slot) { (void)port; (void)slot; return 6; }  /* scePadGetState: stable */
@@ -126,27 +126,76 @@ int func_001930d0(int port, int slot, int offs, int lock) { (void)port; (void)sl
 int func_00193488(int port, int slot) { (void)port; (void)slot; return 0; }   /* scePadInfoPressMode */
 int func_001934e8(int port, int slot) { (void)port; (void)slot; return 0; }   /* scePadEnterPressMode */
 
-/* ---- memory card (campaign.md TkMc_*, save-data.md): no card in either slot ---- */
-static int mc_last;
-static int mc_cmd;
+/* ---- memory card (campaign.md TkMc_* / TakuSave_* / TakuLoad_*): libmc on host files ----
+ * Port 0 holds a card backed by a directory on the host (host_mc, platform/host/memcard.c); port 1
+ * stays empty. libmc is asynchronous: each call starts a command and sceMcSync later reports the
+ * command number and its result. Here every command finishes at once, so the call records both
+ * and the game's next sceMcSync (always right after, in the same state step) sees it done.
+ * Command numbers (the "reply" codes the game checks): 1 GetInfo, 2 Open, 3 Close, 4 Seek,
+ * 5 Read, 6 Write, 10 Flush, 11 Mkdir, 12 Chdir, 13 GetDir, 16 Format, 17 Unformat. */
+static int mc_cmd, mc_last;
+static int mc_done(int cmd, int result)
+{
+    mc_cmd = cmd;
+    mc_last = result;
+    return 0; /* the request itself was accepted */
+}
 int func_00194380(int port, int slot, int *type, int *free, int *format)      /* sceMcGetInfo */
 {
-    (void)port;
     (void)slot;
-    if (type) *type = 0;
-    if (free) *free = 0;
-    if (format) *format = 0;
-    mc_last = -10;   /* no card (sceMcResNoFormat family: not a usable card) */
-    mc_cmd = 1;      /* sceMcFuncNoCardInfo */
-    return 0;
+    int present = host_mc(1, port, 0, 0, 0, 0);
+    if (type) *type = present ? 2 : 0;             /* 2: a PS2 memory card */
+    if (free) *free = present ? 8000 : 0;          /* free space in KB (an empty 8 MB card) */
+    if (format) *format = present ? 1 : 0;         /* formatted */
+    return mc_done(1, 0);                          /* 0: the same card as last time */
 }
 int func_00194248(int mode, int *command, int *result)                        /* sceMcSync */
 {
     (void)mode;
     if (command) *command = mc_cmd;
     if (result) *result = mc_last;
-    return 1;
+    return 1; /* finished */
 }
+void func_00193808(void) {}                                                   /* sceMcInit */
+int func_00193ba8(int port, int slot, signed char *name, int mode)            /* sceMcOpen */
+{
+    (void)slot;
+    return mc_done(2, host_mc(2, port, (uint32_t)(uintptr_t)name, mode, 0, 0));
+}
+int func_00193d18(int fd) { return mc_done(3, host_mc(3, 0, (uint32_t)fd, 0, 0, 0)); } /* sceMcClose */
+int func_00193dd0(int fd, int offset, int origin, int unused)                 /* sceMcSeek */
+{
+    (void)unused;
+    return mc_done(4, host_mc(4, 0, (uint32_t)fd, offset, origin, 0));
+}
+int func_00193f38(int fd, void *buffer, int size)                             /* sceMcRead */
+{
+    return mc_done(5, host_mc(5, 0, (uint32_t)fd, (int)(uintptr_t)buffer, size, 0));
+}
+int func_00194058(int fd, void *buffer, int size)                             /* sceMcWrite */
+{
+    return mc_done(6, host_mc(6, 0, (uint32_t)fd, (int)(uintptr_t)buffer, size, 0));
+}
+int func_00194a98(int fd) { return mc_done(10, host_mc(10, 0, (uint32_t)fd, 0, 0, 0)); } /* sceMcFlush */
+int func_00193ce0(int port, int slot, char *name)                             /* sceMcMkdir */
+{
+    (void)slot;
+    return mc_done(11, host_mc(11, port, (uint32_t)(uintptr_t)name, 0, 0, 0));
+}
+int func_00194758(int port, int slot, char *name, unsigned char *pwd)         /* sceMcChdir */
+{
+    (void)slot;
+    if (pwd) *pwd = 0; /* the previous directory is not needed */
+    return mc_done(12, host_mc(12, port, (uint32_t)(uintptr_t)name, 0, 0, 0));
+}
+int func_00194578(int port, int slot, char *name, unsigned mode, int maxent, unsigned char *table) /* sceMcGetDir */
+{
+    (void)slot;
+    (void)mode;
+    return mc_done(13, host_mc(13, port, (uint32_t)(uintptr_t)name, maxent, (int)(uintptr_t)table, 0));
+}
+int func_001948a8(int port, int slot) { (void)port; (void)slot; return mc_done(16, 0); } /* sceMcFormat */
+int func_00194e90(int port, int slot) { (void)port; (void)slot; return mc_done(17, 0); } /* sceMcUnformat */
 
 /* ---- movies: skipped until roadmap item 8 (offline transcode). The demultiplexer readMpeg feeds
  * (sceMpegDemuxPss) marks the decoder finished (videoDecGetState reads +0xa8; 3 = finished) and

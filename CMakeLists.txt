@@ -57,8 +57,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${DOTR_DECOMP}/config/ntsc-u/function-builds.json ${CMAKE_SOURCE_DIR}/tools/decomp_sources.py
     ${CMAKE_SOURCE_DIR}/platform/overrides.txt)
 
+# -ftrivial-auto-var-init=zero: the decomp keeps the original's uninitialized locals (on the EE they
+# held stale register values). Without it clang treats reading one as impossible and optimizes on
+# that: Taku_Camp_Ivent_Window's switch with no default became an unchecked table lookup, which
+# read far outside the table on event 0x2757 (deck chosen) and crashed the O3DS.
 set(_wasm_flags --sysroot=${DOTR_WASI_SYSROOT} -std=gnu11 -O2 -fno-strict-aliasing -fwrapv
-    -fno-delete-null-pointer-checks -w
+    -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -w
     -Wno-error=incompatible-pointer-types -Wno-error=int-conversion
     -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types
     -Wno-error=return-type)
@@ -140,7 +144,8 @@ WASM_RT_SRC := ${DOTR_WASM_RT_SRC}
 ")
 
 add_executable(dotr-headless
-    platform/host/main.c platform/host/iso.c platform/host/segmem.c
+    platform/host/main.c platform/host/iso.c platform/host/segmem.c platform/host/gs.c
+    platform/host/gs_hw.c platform/host/gs_sim.c platform/host/memcard.c
     ${_w2c_c}
     ${DOTR_WASM_RT_SRC}/wasm-rt-impl.c)
 target_include_directories(dotr-headless PRIVATE ${_w2c_dir} ${DOTR_WASM_RT_INCLUDE} ${DOTR_WASM_RT_SRC}
