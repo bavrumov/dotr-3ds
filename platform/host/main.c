@@ -6,6 +6,7 @@
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
 #include "gs.h"
+#include "vu1.h"
 #include "gs_gpu.h"
 #include "iso.h"
 #include "memcard.h"
@@ -238,6 +239,28 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 
 static void gs_report(void)
 {
+    vu1_report();
+    {
+        extern unsigned gs_unpack_kinds[64][4];
+        static const char *fmt[16] = {"S-32", "S-16", "S-8", "?", "V2-32", "V2-16", "V2-8", "?",
+                                      "V3-32", "V3-16", "V3-8", "?", "V4-32", "V4-16", "V4-8", "V4-5"};
+        for (int k = 0; k < 16; k++)
+            for (int m = 0; m < 4; m++)
+                if (gs_unpack_kinds[k][m])
+                    printf("[vif] unpack %s%s%s: %u\n", fmt[k], m & 1 ? " masked" : "", m & 2 ? " unsigned" : "",
+                           gs_unpack_kinds[k][m]);
+    }
+#ifndef __3DS__
+    {
+        const char *dump = getenv("DOTR_VU1_DUMP"); /* debug: VU1 micro and data memory at exit */
+        FILE *f = dump ? fopen(dump, "wb") : NULL;
+        if (f) {
+            fwrite(vu1_micro, 1, VU1_MICRO_SIZE, f);
+            fwrite(vu1_mem, 1, VU1_MEM_SIZE, f);
+            fclose(f);
+        }
+    }
+#endif
     if (gs_frames_draw)
         printf("[gs] %d drawn frames: mean %.1f ms, max %.1f\n", gs_frames_draw,
                gs_us_draw / 1000.0 / gs_frames_draw, gs_us_draw_max / 1000.0);
@@ -247,10 +270,10 @@ static void gs_report(void)
     if (gpu_on) {
         const struct gs_hw_stats *h = &gs_hw_stats;
         int n = gs_frames_draw ? gs_frames_draw : 1;
-        printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u, fog %u, "
-               "mid-frame syncs %u\n",
+        printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u "
+               "(%u reads of them skipped), fog %u, mid-frame syncs %u\n",
                h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
-               h->fog, h->syncs);
+               h->rtt_skipped, h->fog, h->syncs);
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
@@ -430,6 +453,42 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     gs_us_frame = 0;
     gs_stats_reset();
     gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
+#ifndef __3DS__
+    { /* debug: DOTR_GIF_LOG=prefix with DOTR_GIF_LOG_FRAME=N writes prefix.p1/.p2/.p3 for frame N */
+        static int log_frame = -2;
+        if (log_frame == -2)
+            log_frame = getenv("DOTR_GIF_LOG_FRAME") ? atoi(getenv("DOTR_GIF_LOG_FRAME")) : -1;
+        if (gs_giflog[0]) {
+            for (int k = 0; k < 3; k++) {
+                fclose(gs_giflog[k]);
+                gs_giflog[k] = NULL;
+            }
+            fclose(gs_giflog_all);
+            gs_giflog_all = NULL;
+        }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG"))
+            for (int k = 0; k < 3; k++) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s.p%d", getenv("DOTR_GIF_LOG"), k + 1);
+                gs_giflog[k] = fopen(path, "wb");
+            }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG")) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s.all", getenv("DOTR_GIF_LOG"));
+            gs_giflog_all = fopen(path, "wb");
+        }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG")) { /* and VRAM at the frame start */
+            extern const uint32_t *gs_vram_words;
+            char path[1024];
+            snprintf(path, sizeof path, "%s.vram", getenv("DOTR_GIF_LOG"));
+            FILE *vf = fopen(path, "wb");
+            if (vf) {
+                fwrite(gs_vram_words, 4, 1 << 20, vf);
+                fclose(vf);
+            }
+        }
+    }
+#endif
 #ifndef __3DS__
     {
         extern int gs_sim_trace;
@@ -829,6 +888,8 @@ static int run(int argc, char **argv)
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
     gs_init();
+    if (getenv("DOTR_SLOW_UPLOADS")) /* debug: the generic per-pixel upload path */
+        gs_fast_uploads = 0;
 #ifdef __3DS__
     gs_poll_hook = poll_keys;
     gpu_on = 1;

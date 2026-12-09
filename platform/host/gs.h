@@ -23,6 +23,9 @@ int gs_display_drawn(uint32_t *rgba, int dw, int dh);
 /* 0: keep transfers, CLUT loads and register state but skip rasterizing (frames not shown). */
 extern int gs_draw;
 
+/* 1: run VU1 microcode (MSCAL) in the interpreter; 0: VU1 work is unpacked but not run. */
+extern int gs_vu1;
+
 /* 1: CT32 uploads take the fast path (the generic one stays for checking). */
 extern int gs_fast_uploads;
 
@@ -36,6 +39,8 @@ struct gs_stats {
 };
 extern struct gs_stats gs_stats;
 void gs_stats_reset(void);
+#include <stdio.h>
+extern FILE *gs_giflog[3], *gs_giflog_all; /* debug: when set, raw GIF data per path (1, 2, 3) is written here */
 extern int gs_trace; /* print every primitive and transfer */
 void gs_debug(void); /* print the display and draw registers */
 

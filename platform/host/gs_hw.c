@@ -365,6 +365,11 @@ static void map_blend(uint64_t alpha, struct gpu_state *st)
 #undef FACTOR
 }
 
+/* Off-screen frame buffers the game draws into (render-to-texture), FBP + 1; 0 ends the list.
+ * Those draws are not translated yet, so draws that sample these buffers are skipped. */
+#define RTT_MAX 8
+static uint32_t rtt_fbp[RTT_MAX];
+
 static const uint8_t atst_map[8] = {GPU_T_NEVER, GPU_T_ALWAYS, GPU_T_LESS, GPU_T_LEQUAL,
                                     GPU_T_EQUAL, GPU_T_GEQUAL, GPU_T_GREATER, GPU_T_NOTEQUAL};
 
@@ -377,9 +382,24 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
      * buffers (render-to-texture for 3D models) are not translated yet. */
     if (fbw != 10 || (fbp != 0 && fbp != 70)) {
         gs_hw_stats.offscreen++;
+        if (bits(cx->frame, 32, 32) != 0xffffffffu) { /* remember the buffer: its contents are not real */
+            int k = 0;
+            while (k < RTT_MAX && rtt_fbp[k] != fbp + 1 && rtt_fbp[k])
+                k++;
+            if (k < RTT_MAX)
+                rtt_fbp[k] = fbp + 1;
+        }
         return 0;
     }
     int tme = bits(attr, 4, 1);
+    if (tme) { /* a texture read from such a buffer (glow and after-image passes) would show garbage */
+        uint32_t tpage = bits(cx->tex0, 0, 14) >> 5;
+        for (int k = 0; k < RTT_MAX && rtt_fbp[k]; k++)
+            if (rtt_fbp[k] == tpage + 1) {
+                gs_hw_stats.rtt_skipped++;
+                return 0;
+            }
+    }
     if (bits(attr, 5, 1))
         gs_hw_stats.fog++; /* fog: not translated yet */
     if (tme) { /* st->tex: hw_prim, which knows the texels the primitive reads */

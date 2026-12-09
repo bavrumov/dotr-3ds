@@ -3,8 +3,8 @@
  *
  * One frame is Main_LoopProc (main.md) without drawing: pads, sound, file requests, the current
  * mode (SzGame_ModeAct, which calls SzDuel_Act once a frame in a duel), view and unit requests,
- * then the vertical-sync work. Main_Draw and RhBase_FlipBuffer are skipped, so the frame speed is
- * fixed at 1. The duel block layout read here is GAME_DATA.md's "The duel block". */
+ * then Main_Draw and the vertical-sync work. The frame speed is fixed at 1 (the host skips
+ * drawing instead when it falls behind). The duel block layout read here is GAME_DATA.md's "The duel block". */
 #include "platform.h"
 #include <stdint.h>
 
@@ -22,6 +22,7 @@ extern int Main_VSync(void);
 extern int SzGame_AddFrameCount(void);
 extern void SzPad_Act(void);
 extern void SzGame_ModeDraw(void);
+extern void Main_Draw(void);
 extern void ExInitPrim(void);
 extern void ExTermPrim(void);
 extern void SzDuel_DrawAllCard(void);
@@ -86,18 +87,7 @@ static void frame(void)
     SzGame_ModeAct();
     SzView_DoRequest(-1, -1);
     SzDuel_DoUnitRequest();
-    /* The parts of Main_Draw that carry state: the mode's 2D draw (duel windows and message
-     * boxes), the cards (their session loads the window textures the fades wait on), the fades
-     * (SzGame_ModeAct waits for them) and the last mode draw. The 3D stage, model and effect
-     * passes are skipped (headless; RhModel's multi-motion setup also
-     * traps here, see the KB). Packets land in plain memory and are never shown. */
-    SzGame_ModeDraw();
-    ExInitPrim();
-    SzDuel_DrawAllCard(); /* also starts the card session that loads the window textures */
-    ExTermPrim();
-    SzGame_ModeDrawAfter();
-    SzFade_DispAll();
-    SzGame_ModeDrawLast();
+    Main_Draw(); /* the whole frame's drawing: view, stage, models (VU1), effects, cards, 2D, fades */
     RhBase_FlipBuffer();
     SzGame_SetFrameSpeed(1);
     dotr_platform_frame();

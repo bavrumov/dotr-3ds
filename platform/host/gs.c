@@ -3,15 +3,24 @@
 #include "gs.h"
 #include "gs_hw.h"
 #include "segmem.h"
+#include "vu1.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct gs_stats gs_stats;
 int gs_trace;
 int gs_draw = 1;
 int gs_fast_uploads = 1;
+#ifdef __3DS__
+int gs_vu1 = 0; /* the interpreter is far too slow for the ARM11; the per-program replacements will run here */
+#else
+int gs_vu1 = 1;
+#endif
+int gs_dbg_notex1; /* debug: VU1 triangles untextured (DOTR_NOTEX1) */
+int gs_dbg_noz1;   /* debug: VU1 triangles without the depth test (DOTR_NOZ1) */
 void (*gs_poll_hook)(void);
 void gs_stats_reset(void) { memset(&gs_stats, 0, sizeof gs_stats); }
 
@@ -625,7 +634,7 @@ static void fragment(const struct ctx *cx, uint64_t attr, int x, int y, uint32_t
             return;
         }
     }
-    if (bits(test, 16, 1)) { /* depth test */
+    if (bits(test, 16, 1) && !gs_dbg_noz1) { /* depth test */
         uint32_t zbp = bits(zbuf, 0, 9) * 32, zpsm = bits(zbuf, 24, 4) | 0x30;
         uint32_t zmax = zpsm == PSMZ32 ? 0xffffffffu : zpsm == PSMZ24 ? 0xffffff : 0xffff;
         if (z > zmax)
@@ -673,7 +682,10 @@ static void fragment(const struct ctx *cx, uint64_t attr, int x, int y, uint32_t
     uint32_t outv;
     if (d16) {
         outv = ((c >> 3) & 0x1f) | ((c >> 11) & 0x1f) << 5 | ((c >> 19) & 0x1f) << 10 | ((c >> 31) & 1) << 15;
-        outv = (outv & ~fbmsk) | (d & fbmsk & 0xffff);
+        /* FBMSK is in the 32-bit layout: each 5551 field is masked by its colour's top bits */
+        uint32_t m16 = ((fbmsk >> 3) & 0x1f) | ((fbmsk >> 11) & 0x1f) << 5 | ((fbmsk >> 19) & 0x1f) << 10 |
+                       ((fbmsk >> 31) & 1) << 15;
+        outv = (outv & ~m16) | (d & m16);
     } else {
         outv = (c & ~fbmsk) | (d & fbmsk);
     }
@@ -744,7 +756,7 @@ static void draw_triangle(const struct vtx *v0, const struct vtx *v1, const stru
 {
     uint64_t attr = prim_attr();
     const struct ctx *cx = &r.c[bits(attr, 9, 1)];
-    int tme = bits(attr, 4, 1), fst = bits(attr, 8, 1), iip = bits(attr, 3, 1);
+    int tme = bits(attr, 4, 1) && !gs_dbg_notex1, fst = bits(attr, 8, 1), iip = bits(attr, 3, 1);
     float x[3] = {v0->x / 16.0f, v1->x / 16.0f, v2->x / 16.0f};
     float y[3] = {v0->y / 16.0f, v1->y / 16.0f, v2->y / 16.0f};
     float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
@@ -957,7 +969,7 @@ struct gif {
     uint64_t regs;
     int open; /* inside a tag's data */
 };
-static struct gif path2, path3;
+static struct gif path1, path2, path3;
 
 static void gif_packed(const uint32_t *q, uint32_t desc)
 {
@@ -1001,9 +1013,20 @@ static void gif_packed(const uint32_t *q, uint32_t desc)
     }
 }
 
+FILE *gs_giflog[3], *gs_giflog_all; /* debug: raw GIF data per path (1, 2, 3) of a chosen frame */
+
 /* Feed n quadwords to a path. */
 static void gif_feed(struct gif *g, const uint32_t *q, uint32_t n)
 {
+    if (gs_giflog[0]) {
+        FILE *f = gs_giflog[g == &path1 ? 0 : g == &path2 ? 1 : 2];
+        fwrite(q, 16, n, f);
+        if (gs_giflog_all) { /* all paths in order: u32 path, u32 qwords, data */
+            uint32_t h[2] = {g == &path1 ? 1u : g == &path2 ? 2u : 3u, n};
+            fwrite(h, 4, 2, gs_giflog_all);
+            fwrite(q, 16, n, gs_giflog_all);
+        }
+    }
     while (n) {
         if (!g->open) {
             uint64_t lo = (uint64_t)q[0] | (uint64_t)q[1] << 32;
@@ -1066,16 +1089,164 @@ static void gif_feed(struct gif *g, const uint32_t *q, uint32_t n)
 }
 
 /* ---------------------------------------------------------------------------------------------
- * VIF1: a word stream. DIRECT/DIRECTHL go to path 2; VU1 work (MPG, UNPACK, MSCAL) is counted
- * and skipped until the VU1 programs are replaced (roadmap 5).
+ * VIF1: a word stream. DIRECT/DIRECTHL go to path 2. MPG loads VU1 micro memory, UNPACK fills
+ * VU1 data memory (formats, CL/WL cycles, masks, ROW/COL and the offset/difference modes as in
+ * the VIF chapter of the EE User's Manual), MSCAL/MSCNT run the VU1 interpreter, whose XGKICKs
+ * come back here as path 1.
  * ------------------------------------------------------------------------------------------- */
 static struct {
-    uint32_t skip;     /* words of the current command's data still to skip */
     uint32_t direct;   /* words of DIRECT data still to come */
     uint32_t qbuf[4];
     int qn;
-    uint32_t cl, wl;
+    uint32_t cl, wl, mask, mode, row[4], col[4];
+    uint32_t base, ofst, tops, itops, dbf;
+    uint32_t cmd;      /* command whose data is being collected */
+    uint32_t need, got;
+    uint32_t buf[1024 + 8];
 } vif;
+
+static void xgkick(uint32_t a)
+{
+    path1.open = 0;
+    static int env = -1, envz = -1;
+    if (env < 0) {
+        env = getenv("DOTR_NOTEX1") != NULL;
+        envz = getenv("DOTR_NOZ1") != NULL;
+    }
+    gs_dbg_notex1 = env;
+    gs_dbg_noz1 = envz;
+    for (int guard = 0; guard < 1024; guard++) {
+        const uint32_t *t = (const uint32_t *)(vu1_mem + ((a & 0x3ffu) << 4));
+        uint64_t lo = (uint64_t)t[0] | (uint64_t)t[1] << 32;
+        uint32_t nloop = (uint32_t)(lo & 0x7fff), eop = (uint32_t)(lo >> 15) & 1;
+        uint32_t flg = (uint32_t)(lo >> 58) & 3, nreg = (uint32_t)(lo >> 60);
+        if (!nreg)
+            nreg = 16;
+        uint32_t size = 1 + (flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop);
+        while (size) { /* the packet may wrap around the end of VU1 memory */
+            uint32_t q = a & 0x3ffu, take = 1024 - q < size ? 1024 - q : size;
+            gif_feed(&path1, (const uint32_t *)(vu1_mem + (q << 4)), take);
+            a += take;
+            size -= take;
+        }
+        if (eop)
+            break;
+    }
+    gs_dbg_notex1 = 0;
+    gs_dbg_noz1 = 0;
+}
+
+static void vif_mscal(int pc)
+{
+    vu1_top = vif.tops;
+    vu1_itop = vif.itops;
+    vif.dbf ^= 1;
+    vif.tops = vif.base + (vif.dbf ? vif.ofst : 0);
+    gs_stats.mscal++;
+    if (gs_vu1)
+        vu1_run(pc, xgkick);
+}
+
+/* One element of an UNPACK input stream: element k of size bits (32, 16, 8). */
+static inline uint32_t unpack_elem(const uint8_t *d, uint32_t k, uint32_t vl, int usn)
+{
+    switch (vl) {
+    case 0: { uint32_t v; memcpy(&v, d + k * 4, 4); return v; }
+    case 1: { uint16_t v; memcpy(&v, d + k * 2, 2); return usn ? v : (uint32_t)(int32_t)(int16_t)v; }
+    default: return usn ? d[k] : (uint32_t)(int32_t)(int8_t)d[k];
+    }
+}
+
+unsigned gs_unpack_kinds[64][4]; /* debug: UNPACK counts by format, [fmt][masked|usn<<1] */
+static void vif_unpack(void)
+{
+    uint32_t cmd = vif.cmd >> 24 & 0x7f, imm = vif.cmd & 0xffff, num = (vif.cmd >> 16) & 0xff;
+    gs_unpack_kinds[cmd & 0xf][((cmd >> 4) & 1) | ((imm >> 13) & 2)]++;
+    uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, masked = cmd & 0x10;
+    uint32_t addr = imm & 0x3ff, usn = (imm >> 14) & 1;
+    if (imm & 0x8000)
+        addr += vif.tops;
+    uint32_t cl = vif.cl, wl = vif.wl ? vif.wl : 1;
+    const uint8_t *d = (const uint8_t *)vif.buf;
+    uint32_t elems = vn + 1, k = 0; /* element index into the stream */
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t cyc = i % wl, q;
+        int fill;
+        if (cl >= wl) {
+            q = addr + (i / wl) * cl + cyc;
+            fill = 0;
+        } else {
+            q = addr + i;
+            fill = cyc >= cl;
+        }
+        uint32_t v[4] = {0, 0, 0, 0};
+        if (!fill) {
+            if (vn == 3 && vl == 3) { /* V4-5: RGBA 5551 */
+                uint16_t c;
+                memcpy(&c, d + k * 2, 2);
+                v[0] = (c & 0x1fu) << 3;
+                v[1] = ((c >> 5) & 0x1fu) << 3;
+                v[2] = ((c >> 10) & 0x1fu) << 3;
+                v[3] = ((c >> 15) & 1u) << 7;
+                k++;
+            } else if (vn == 0) {
+                v[0] = v[1] = v[2] = v[3] = unpack_elem(d, k, vl, (int)usn);
+                k++;
+            } else {
+                for (uint32_t e = 0; e < elems; e++)
+                    v[e] = unpack_elem(d, k + e, vl, (int)usn);
+                if (vn == 1) { /* V2: z, w repeat x, y */
+                    v[2] = v[0];
+                    v[3] = v[1];
+                } else if (vn == 2) { /* V3: w is whatever follows in the stream */
+                    uint32_t avail = vif.got * 32 / (32u >> vl);
+                    v[3] = k + 3 < avail ? unpack_elem(d, k + 3, vl, (int)usn) : 0;
+                }
+                k += elems;
+            }
+        }
+        uint32_t *m = (uint32_t *)(vu1_mem + ((q & 0x3ffu) << 4));
+        uint32_t mrow = cyc < 3 ? cyc : 3;
+        for (int c = 0; c < 4; c++) {
+            uint32_t sel = masked ? (vif.mask >> (mrow * 8 + (uint32_t)c * 2)) & 3 : 0;
+            if (fill && sel == 0)
+                sel = 1; /* no data for a filling write: the manual leaves it to the mask */
+            switch (sel) {
+            case 0:
+                if (vif.mode == 1)
+                    m[c] = v[c] + vif.row[c];
+                else if (vif.mode == 2)
+                    m[c] = vif.row[c] = v[c] + vif.row[c];
+                else
+                    m[c] = v[c];
+                break;
+            case 1: m[c] = vif.row[c]; break;
+            case 2: m[c] = vif.col[mrow]; break;
+            default: break; /* write-protected */
+            }
+        }
+    }
+}
+
+/* All data words of the current command are in vif.buf. */
+static void vif_finish(void)
+{
+    uint32_t cmd = (vif.cmd >> 24) & 0x7f, imm = vif.cmd & 0xffff;
+    if ((cmd & 0x60) == 0x60) {
+        vif_unpack();
+    } else if (cmd == 0x4a) { /* MPG */
+        uint32_t pairs = vif.got / 2;
+        for (uint32_t p = 0; p < pairs; p++)
+            memcpy(vu1_micro + (((imm + p) & 0x7ffu) << 3), &vif.buf[p * 2], 8);
+    } else if (cmd == 0x20) {
+        vif.mask = vif.buf[0];
+    } else if (cmd == 0x30) {
+        memcpy(vif.row, vif.buf, 16);
+    } else if (cmd == 0x31) {
+        memcpy(vif.col, vif.buf, 16);
+    }
+    vif.need = 0;
+}
 
 static void vif_word(uint32_t w)
 {
@@ -1088,13 +1259,17 @@ static void vif_word(uint32_t w)
         vif.direct--;
         return;
     }
-    if (vif.skip) {
-        vif.skip--;
+    if (vif.need) {
+        vif.buf[vif.got++] = w;
+        if (vif.got == vif.need)
+            vif_finish();
         return;
     }
     uint32_t cmd = (w >> 24) & 0x7f, imm = w & 0xffff, num = (w >> 16) & 0xff;
     if (gs_trace && cmd)
         printf("[gst] vif %08x\n", (unsigned)w);
+    vif.cmd = w;
+    vif.got = 0;
     if ((cmd & 0x60) == 0x60) { /* UNPACK */
         uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256;
         uint32_t bits_per = (32u >> vl) * (vn + 1);
@@ -1103,22 +1278,29 @@ static void vif_word(uint32_t w)
         uint32_t vectors = n;
         if (vif.wl > vif.cl && vif.wl)
             vectors = vif.cl * (n / vif.wl) + ((n % vif.wl) < vif.cl ? n % vif.wl : vif.cl);
-        vif.skip = (vectors * bits_per + 31) / 32;
+        vif.need = (vectors * bits_per + 31) / 32;
         gs_stats.unpacks++;
+        if (!vif.need)
+            vif_finish();
         return;
     }
     switch (cmd) {
     case 0x01: vif.cl = imm & 0xff; vif.wl = (imm >> 8) & 0xff; break; /* STCYCL */
-    case 0x14: case 0x15: case 0x17: gs_stats.mscal++; break;          /* MSCAL/MSCALF/MSCNT */
-    case 0x20: vif.skip = 1; break;                                     /* STMASK */
-    case 0x30: case 0x31: vif.skip = 4; break;                          /* STROW/STCOL */
-    case 0x4a: vif.skip = (num ? num : 256) * 2; gs_stats.mpg++; break; /* MPG */
+    case 0x02: vif.ofst = imm & 0x3ff; vif.dbf = 0; vif.tops = vif.base; break; /* OFFSET */
+    case 0x03: vif.base = imm & 0x3ff; break;                          /* BASE */
+    case 0x04: vif.itops = imm & 0x3ff; break;                         /* ITOP */
+    case 0x05: vif.mode = imm & 3; break;                              /* STMOD */
+    case 0x14: case 0x15: vif_mscal((int)imm); break;                  /* MSCAL/MSCALF */
+    case 0x17: vif_mscal(-1); break;                                   /* MSCNT */
+    case 0x20: vif.need = 1; break;                                    /* STMASK */
+    case 0x30: case 0x31: vif.need = 4; break;                         /* STROW/STCOL */
+    case 0x4a: vif.need = (num ? num : 256) * 2; gs_stats.mpg++; break; /* MPG */
     case 0x50: case 0x51:                                               /* DIRECT/DIRECTHL */
         vif.direct = (imm ? imm : 65536) * 4;
         vif.qn = 0;
         gs_stats.direct_qw += imm ? imm : 65536;
         break;
-    default: break; /* NOP, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, FLUSH* */
+    default: break; /* NOP, MSKPATH3, MARK, FLUSH* */
     }
 }
 
@@ -1147,10 +1329,13 @@ static void send(int vif1, const uint32_t *q, uint32_t qwc)
             gif_feed(&path2, q + i, qw);
             i += qw * 4;
             vif.direct -= qw * 4;
-        } else if (vif.skip && !vif.direct) { /* VU1 data, not used yet */
-            uint32_t k = vif.skip < n - i ? vif.skip : n - i;
-            vif.skip -= k;
+        } else if (vif.need && !vif.direct) { /* command data (UNPACK, MPG, ...): bulk copy */
+            uint32_t k = vif.need - vif.got < n - i ? vif.need - vif.got : n - i;
+            memcpy(&vif.buf[vif.got], q + i, k * 4);
+            vif.got += k;
             i += k;
+            if (vif.got == vif.need)
+                vif_finish();
         } else {
             vif_word(q[i++]);
         }

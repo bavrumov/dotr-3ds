@@ -58,7 +58,7 @@ void gs_hw_init(const struct gpu_backend *be);
 void gs_hw_frame(void);
 
 struct gs_hw_stats {
-    unsigned batches, verts, dropped, offscreen, fog;
+    unsigned batches, verts, dropped, offscreen, fog, rtt_skipped;
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;
     unsigned tex_live, tex_bytes, frame_tex_max; /* bytes; most drawn with in one frame */
     unsigned syncs;

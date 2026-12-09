@@ -1,8 +1,3 @@
 # Decomp functions the platform layer (platform/wasm/overrides.c) implements instead of the decomp's
 # C. The upstream sources stay untouched; the port build just leaves these units out.
 # Each entry must be the only function in its source file (tools/decomp_sources.py checks).
-
-# Headless: models are not drawn. The VU1 packet path follows motion data that only the GS/VU1
-# pipeline sets up (bad pointer in lRhModel_GetInterpolateMotionItem from the title's rose). The
-# graphics milestone replaces this with citro3D.
-RhModel_Draw
