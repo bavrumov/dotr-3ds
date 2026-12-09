@@ -21,6 +21,11 @@ DOTR_IMPORT(host_write) void host_write(int fd, const char *text, int length);
 DOTR_IMPORT(host_disc_find) int host_disc_find(const char *path, uint32_t *sector, uint32_t *size);
 /* Copies length bytes from disc byte position sector * 2048 + offset to dst; returns bytes read. */
 DOTR_IMPORT(host_disc_read) int host_disc_read(uint32_t sector, uint32_t offset, void *dst, uint32_t length);
+/* Memory card port 0 on host files (platform/host/memcard.c): op is the libmc command number
+ * (1 card present?, 2 open, 3 close, 4 seek, 5 read, 6 write, 10 flush, 11 mkdir, 12 chdir,
+ * 13 getdir); the arguments are the command's, PS2 addresses as integers. libmc results:
+ * >= 0 success, -4 no such entry (or mkdir: exists), -5 access denied. */
+DOTR_IMPORT(host_mc) int host_mc(int op, int port, uint32_t a, int b, int c, int d);
 DOTR_IMPORT(host_exit) void host_exit(int code);
 /* Marks the end of a game frame (frame -1 marks the start of the first one); the host times the
  * frames and reports the distribution at exit. Returns non-zero when the user asked to stop. */

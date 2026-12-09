@@ -8,6 +8,7 @@
 #include "gs.h"
 #include "gs_gpu.h"
 #include "iso.h"
+#include "memcard.h"
 #include "segmem.h"
 #include "watchdog.h"
 #include "wasm-rt.h"
@@ -209,6 +210,8 @@ static int trace_frame = -1; /* --gs-trace F: print frame F's primitives */
 /* GPU translation on (gs_hw.c): always on the 3DS (citro3D); on macOS with --gpu-sim, which draws
  * through a model of the 3DS pipeline instead of the reference GS. */
 static int gpu_on;
+static uint32_t peek_addr; /* --peek ADDR: print that PS2 byte every 1000 frames (debugging) */
+static int no_draw; /* --no-draw: rasterize only the frames --dump-frames asks for */
 #ifdef __3DS__
 float gs_c3d_gpu_ms(void);
 void gs_c3d_screenshot(void);
@@ -443,6 +446,10 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     }
     io_us = io_bytes = 0;
     cur_frame = f + 1;
+    if (no_draw)
+        gs_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
+    if (peek_addr && f % 1000 == 0)
+        printf("[peek] frame %d: 0x%08x = 0x%02x\n", f, (unsigned)peek_addr, *(uint8_t *)dotr_ptr(peek_addr, 1));
 #ifdef __3DS__
     if (pace_60 && !gpu_on) { /* with the GPU on, C3D_FrameBegin holds frames to 60 Hz */
         u64 target = frame_last + FRAME_BUDGET_US;
@@ -487,6 +494,33 @@ u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
     memcpy(dotr_ptr(sector, 4), &s, 4);
     memcpy(dotr_ptr(size, 4), &n, 4);
     return 1;
+}
+
+/* libmc commands for the memory card (memcard.c); see host_mc in platform/wasm/platform.h */
+u32 w2c_env_host_mc(struct w2c_env *env, u32 op, u32 port, u32 a, u32 b, u32 c, u32 d)
+{
+    (void)env;
+    (void)d;
+    int r;
+    switch (op) {
+    case 1: r = dotr_mc_present((int)port); break;
+    case 2: r = dotr_mc_open((int)port, (const char *)dotr_ptr(a, 1), (int)b); break;
+    case 3: r = dotr_mc_close((int)a); break;
+    case 4: r = dotr_mc_seek((int)a, (int)b, (int)c); break;
+    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); break;
+    case 6: r = dotr_mc_write((int)a, dotr_ptr(b, c), (int)c); break;
+    case 10: r = dotr_mc_flush((int)a); break;
+    case 11: r = dotr_mc_mkdir((int)port, (const char *)dotr_ptr(a, 1)); break;
+    case 12: r = dotr_mc_chdir((int)port, (const char *)dotr_ptr(a, 1)); break;
+    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); break;
+    default: r = -1; break;
+    }
+    static const char *const names[14] = {0, 0, "open", "close", "seek", "read", "write", 0, 0, 0,
+                                          "flush", "mkdir", "chdir", "getdir"};
+    int named = op == 2 || op >= 11;
+    if (op != 1 && op < 14 && names[op]) /* the save/load steps, in the log */
+        printf("[mc] %s %s-> %d\n", names[op], named ? (const char *)dotr_ptr(a, 1) : "", r);
+    return (u32)r;
 }
 
 u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst, u32 length)
@@ -774,7 +808,9 @@ static int run(int argc, char **argv)
                     dump_list[dump_count++] = (int)strtol(l, &e, 10);
         }
         else if (!strcmp(a, "--gpu-sim")) gpu_on = 1;
-        else if (!strcmp(a, "--no-draw")) { extern int gs_draw; gs_draw = 0; } /* logic and GS state only */
+        else if (!strcmp(a, "--mc") && v) dotr_mc_dir = argv[++i]; /* memory card directory */
+        else if (!strcmp(a, "--peek") && v) peek_addr = (uint32_t)strtoul(argv[++i], NULL, 0); /* debug */
+        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0; /* logic and GS state only, except dumped frames */
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
@@ -991,6 +1027,7 @@ int main(int argc, char **argv)
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
     wd_start();
+    dotr_mc_dir = DOTR_SD_DIR "/mc0"; /* memory card port 0 */
     /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
     hidScanInput();
     if (hidKeysHeld() & KEY_R) {
