@@ -388,9 +388,9 @@ static uint32_t rtt_fbp[RTT_MAX];
  * 640 x 448 buffer that the duel draws its monsters, hand cards and whole scenes into, then pastes
  * onto the screen) are GPU render targets at the screen's scale, sampled where the game reads
  * the buffer as a texture. Target 0 is the screen. */
-#define RT_MAX 2
+#define RT_MAX 4
 static struct {
-    uint32_t fbp, psm; /* psm: the format last drawn in */
+    uint32_t fbp, fbw, psm; /* psm: the format last drawn in */
     void *hw;
 } rts[RT_MAX];
 static int map_rt_read; /* map_state: the target sampled (index + 1) */
@@ -401,14 +401,18 @@ static void *map_rt_tex; /* map_state: the draw samples this off-screen target *
 
 static void flush_draws(void);
 
-static int rt_find(uint32_t fbp, int create)
+/* A buffer at FBP drawn with width FBW: the same memory at another width is another picture
+ * (the duel draws each hand card into the top-left corner of FBP 280 at FBW 5, 320 wide, then
+ * pastes it), so each width is its own target, at the screen's scale. */
+static int rt_find(uint32_t fbp, uint32_t fbw, int create)
 {
     for (int i = 0; i < nrt; i++)
-        if (rts[i].fbp == fbp)
+        if (rts[i].fbp == fbp && rts[i].fbw == fbw)
             return rts[i].hw ? i + 1 : 0;
     if (!create || nrt == RT_MAX || !be->rt_create)
         return 0;
     rts[nrt].fbp = fbp;
+    rts[nrt].fbw = fbw;
     rts[nrt].hw = be->rt_create();
     nrt++;
     return rts[nrt - 1].hw ? nrt : 0;
@@ -437,10 +441,11 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
     map_rt_tex = NULL;
     uint32_t fbp = bits(cx->frame, 0, 9), fbw = bits(cx->frame, 16, 6);
     /* The game's two display buffers (sceGsSetDefDBuff: 640 x 448 at FBP 0 and 70) are the screen;
-     * other buffers of their width are render targets; the rest are not translated. */
-    if (fbw == 10 && fbp != 0 && fbp != 70)
-        map_rt = rt_find(fbp, 1);
-    if (fbw != 10 || (fbp != 0 && fbp != 70 && !map_rt)) {
+     * other buffers of that width or half of it are render targets; the rest are not translated. */
+    int screen = fbw == 10 && (fbp == 0 || fbp == 70);
+    if (!screen && (fbw == 10 || fbw == 5))
+        map_rt = rt_find(fbp, fbw, 1);
+    if (!screen && !map_rt) {
         gs_hw_stats.offscreen++;
         if (bits(cx->frame, 32, 32) != 0xffffffffu) { /* remember the buffer: its contents are not real */
             int k = 0;
@@ -452,8 +457,8 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
         return 0;
     }
     int tme = bits(attr, 4, 1);
-    if (tme && bits(cx->tex0, 0, 5) == 0 && bits(cx->tex0, 14, 6) == 10) { /* reads a render target */
-        int r = rt_find(bits(cx->tex0, 0, 14) >> 5, 0);
+    if (tme && bits(cx->tex0, 0, 5) == 0) { /* reads a render target (at the width it was drawn) */
+        int r = rt_find(bits(cx->tex0, 0, 14) >> 5, bits(cx->tex0, 14, 6), 0);
         if (r) {
             if (r == map_rt) /* itself */
                 return 0;
@@ -549,8 +554,24 @@ static float zmap(const struct ctx *cx, uint32_t z)
 #define SX (GPU_W / 640.0f / 16.0f)
 #define SY (GPU_H / 448.0f / 16.0f)
 
+static void sync_gpu(void);
+static int mcap, mvn;
+
+/* A vertex buffer is full: submit what is recorded, wait for the GPU, and start both buffers over
+ * (heavy duel frames passed the 3DS's 30000 vertices, and the hand cards, drawn last, were lost). */
+static void restart_buffers(void)
+{
+    sync_gpu(); /* (gs_sim has no sync: it draws at once) */
+    gs_hw_stats.verts += (unsigned)vn; /* gs_hw_frame counts the rest */
+    vn = batch_first = 0;
+    mvn = 0;
+    gs_hw_stats.restarts++;
+}
+
 static struct gpu_vertex *alloc_verts(int n)
 {
+    if (vb && vn + n > vcap && n <= vcap)
+        restart_buffers();
     if (!vb || vn + n > vcap) {
         gs_hw_stats.dropped++;
         return NULL;
@@ -748,7 +769,6 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
 }
 
 static struct gpu_mesh_vertex *mvb;
-static int mcap, mvn;
 /* The mesh draw being built: consecutive batches with the same state and constants join it
  * (strips through two repeated vertices, which make empty triangles). */
 static struct {
@@ -957,6 +977,8 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     u.misc[1] = (float)dbl(m->alpha) / 255.0f;
     u.misc[2] = 1.0f / 255.0f;
 
+    if (mvb && mvn + m->n + 2 > mcap)
+        restart_buffers();
     if (!mvb || mvn + m->n + 2 > mcap) {
         gs_hw_stats.dropped++;
         return;

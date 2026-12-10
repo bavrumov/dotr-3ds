@@ -94,6 +94,7 @@ void gs_hw_frame(void);
 
 struct gs_hw_stats {
     unsigned batches, verts, dropped, offscreen, fog, rtt_skipped;
+    unsigned restarts; /* vertex buffers full mid-frame: GPU synced and the buffers started over */
     unsigned rt_draws, rt_reads, rt_switches; /* draws into off-screen targets, draws sampling them, target changes */
     unsigned meshes, mesh_verts, mesh_other; /* 3D mesh draws, their vertices, meshes not drawn (kind) */
     unsigned mesh_bad; /* mesh triangles dropped for a non-finite position (they can wedge the PICA) */

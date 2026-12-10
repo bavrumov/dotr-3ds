@@ -296,9 +296,9 @@ static void gs_report(void)
         const struct gs_hw_stats *h = &gs_hw_stats;
         int n = gs_frames_draw ? gs_frames_draw : 1;
         printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u "
-               "(%u reads of them skipped), fog %u, mid-frame syncs %u\n",
+               "(%u reads of them skipped), fog %u, mid-frame syncs %u (buffers full %u)\n",
                h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
-               h->rtt_skipped, h->fog, h->syncs);
+               h->rtt_skipped, h->fog, h->syncs, h->restarts);
         printf("[gpu] meshes: %u draws, %u vertices (%.0f and %.0f a frame), %u not drawn; VU1 batches %u, "
                "%u not decoded; %u triangles non-finite, %u clipped\n",
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
