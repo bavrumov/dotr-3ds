@@ -507,12 +507,27 @@ static void trx_data(const uint32_t *q, int words)
     }
     const char *was = wd_where;
     WD("upload hash");
-    uint32_t h1 = 0x811c9dc5u, h2 = 0;
-    for (uint32_t i = 0; i < trx_need; i++) {
-        uint32_t w = q[i];
-        h1 = (h1 ^ w) * 0x01000193u;
-        h2 = ((h2 << 5) | (h2 >> 27)) + w * 0x9e3779b1u;
+    /* Two running sums (Fletcher style: the second weighs each word by its position): adds only,
+     * so the loop runs at memory speed on the ARM11, where the earlier multiply chains cost more
+     * than the writes they saved. Four lanes, folded at the end. */
+    uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, i = 0;
+    for (; i + 4 <= trx_need; i += 4) {
+        __builtin_prefetch(q + i + 32);
+        a0 += q[i];
+        a1 += q[i + 1];
+        a2 += q[i + 2];
+        a3 += q[i + 3];
+        b0 += a0;
+        b1 += a1;
+        b2 += a2;
+        b3 += a3;
     }
+    for (; i < trx_need; i++) {
+        a0 += q[i];
+        b0 += a0;
+    }
+    uint32_t h1 = a0 ^ (a1 * 3u) ^ (a2 * 5u) ^ (a3 * 7u) ^ trx_need;
+    uint32_t h2 = b0 + (b1 << 7 | b1 >> 25) + (b2 << 14 | b2 >> 18) + (b3 << 21 | b3 >> 11);
     uint32_t slot = (uint32_t)(((trx_key[0] ^ trx_key[1] * 31u ^ trx_key[2] * 131u) * 0x9e3779b97f4a7c15ull) >> 54) &
                     (UPC - 1);
     gs_upload_stats.transfers++;
@@ -1280,11 +1295,47 @@ static void vif_unpack(void)
     uint32_t cl = vif.cl, wl = vif.wl ? vif.wl : 1;
     const uint8_t *d = (const uint8_t *)vif.buf;
     uint32_t elems = vn + 1, k = 0; /* element index into the stream */
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t cyc = i % wl, q;
+    /* Fast path for what the game sends (V4-32, V3-32, V3-16; no mask, no row addition, no
+     * filling): straight copies. cyc and blk count i % wl and i / wl (the ARM11 has no divide). */
+    if (!masked && vif.mode == 0 && cl >= wl && vl <= 1 && (vn == 2 || vn == 3)) {
+        uint32_t avail = vif.got * 32 / (32u >> vl); /* elements in the stream */
+        uint32_t cyc = 0, row = addr;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t *m = (uint32_t *)(vu1_mem + (((row + cyc) & 0x3ffu) << 4));
+            if (vl == 0) {
+                const uint32_t *w = (const uint32_t *)d + k;
+                m[0] = w[0];
+                m[1] = w[1];
+                m[2] = w[2];
+                m[3] = vn == 3 || k + 3 < avail ? w[3] : 0; /* V3: w is whatever follows */
+            } else {
+                const uint16_t *h = (const uint16_t *)d + k;
+                if (usn) {
+                    m[0] = h[0];
+                    m[1] = h[1];
+                    m[2] = h[2];
+                    m[3] = vn == 3 || k + 3 < avail ? h[3] : 0;
+                } else {
+                    m[0] = (uint32_t)(int32_t)(int16_t)h[0];
+                    m[1] = (uint32_t)(int32_t)(int16_t)h[1];
+                    m[2] = (uint32_t)(int32_t)(int16_t)h[2];
+                    m[3] = vn == 3 || k + 3 < avail ? (uint32_t)(int32_t)(int16_t)h[3] : 0;
+                }
+            }
+            k += elems;
+            if (++cyc == wl) {
+                cyc = 0;
+                row += cl;
+            }
+        }
+        return;
+    }
+    uint32_t cyc = 0, blk = 0; /* i % wl, i / wl */
+    for (uint32_t i = 0; i < n; i++, cyc = cyc + 1 == wl ? (blk++, 0) : cyc + 1) {
+        uint32_t q;
         int fill;
         if (cl >= wl) {
-            q = addr + (i / wl) * cl + cyc;
+            q = addr + blk * cl + cyc;
             fill = 0;
         } else {
             q = addr + i;

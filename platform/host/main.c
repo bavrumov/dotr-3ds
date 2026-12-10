@@ -220,6 +220,7 @@ void gs_c3d_screenshot(void);
 void gs_c3d_queue_state(unsigned *num, unsigned *cur, unsigned *last);
 void gs_c3d_queue_dump(char *buf, unsigned size);
 int gs_c3d_queue_kick(void);
+void gs_c3d_hang_dump(void (*save)(const char *path, const void *p, unsigned n));
 unsigned gs_c3d_wait_us(void);
 static double gpu_ms_sum, gpu_ms_max;
 #endif
@@ -1074,6 +1075,22 @@ static void wd_say(const char *msg)
     }
 }
 
+/* Write a whole file through the FS service (the watchdog avoids stdio). */
+static void wd_save(const char *path, const void *p, unsigned n)
+{
+    FS_Archive sd;
+    Handle f;
+    if (R_FAILED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""))))
+        return;
+    if (R_SUCCEEDED(FSUSER_OpenFile(&f, sd, fsMakePath(PATH_ASCII, path), FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) {
+        u32 done;
+        FSFILE_SetSize(f, 0);
+        FSFILE_Write(f, &done, 0, p, n, FS_WRITE_FLUSH);
+        FSFILE_Close(f);
+    }
+    FSUSER_CloseArchive(sd);
+}
+
 static void wd_main(void *arg)
 {
     (void)arg;
@@ -1099,6 +1116,12 @@ static void wd_main(void *arg)
             gs_c3d_queue_dump(msg + n, sizeof msg - n - 2);
             strcat(msg, "\n");
             wd_say(msg);
+            static int dumped;
+            if (!dumped) { /* the stuck GPU work, for decoding on the Mac */
+                dumped = 1;
+                gs_c3d_hang_dump(wd_save);
+                wd_say("[watchdog] saved the stuck command list: hang_hdr/cmd/vbo/mvbo.bin\n");
+            }
             /* Test: if only the last command's completion is missing, deliver it. If the game
              * then runs on with the right picture, the interrupt was lost, not the work. */
             if (gs_c3d_queue_kick()) {

@@ -389,6 +389,26 @@ void gs_c3d_queue_dump(char *buf, unsigned size)
     }
 }
 
+/* For the watchdog, once, on a hang: save the first unfinished P3D command list and this frame's
+ * vertex buffers to the SD card, with a header of their addresses (decoded on the Mac:
+ * tools/pica_dump.py). The GPU reads physical addresses; the header maps them back. */
+void gs_c3d_hang_dump(void (*save)(const char *path, const void *p, unsigned n))
+{
+    gxCmdQueue_s *q = QUEUE;
+    for (unsigned i = q->lastEntry; i < q->numEntries; i++) {
+        const u32 *d = q->entries[i].data;
+        if ((d[0] & 0xff) != 1)
+            continue;
+        u32 hdr[8] = {0x504943u, d[1], osConvertVirtToPhys((void *)d[1]), d[2], (u32)vbo,
+                      osConvertVirtToPhys(vbo), (u32)mvbo, osConvertVirtToPhys(mvbo)};
+        save("/3ds/dotr/hang_hdr.bin", hdr, sizeof hdr);
+        save("/3ds/dotr/hang_cmd.bin", (const void *)d[1], d[2]);
+        save("/3ds/dotr/hang_vbo.bin", vbo, (unsigned)vbo_hi * sizeof *vbo);
+        save("/3ds/dotr/hang_mvbo.bin", mvbo, (unsigned)mvbo_hi * sizeof *mvbo);
+        return;
+    }
+}
+
 void gxCmdQueueInterrupt(GSPGPU_Event irq); /* libctru's queue handler: global, not in its headers */
 
 /* For the watchdog: if everything was sent and only the last command never reported done,
