@@ -696,8 +696,7 @@ static int mesh_planes(const struct gpu_mesh_unif *u, const float *near, float p
         pl[3][c] = GUARD * u->pos[3][c] - u->pos[1][c];
         pl[4][c] = GUARD * u->pos[3][c] + u->pos[1][c];
     }
-    pl[0][3] -= 1e-6f; /* w > 1e-6 */
-    n = 5;
+    n = 5; /* plane 0 (w) is tested against 1e-6, not 0 (mesh_clip) */
     if (near) {
         memcpy(pl[5], near, sizeof pl[5]);
         n = 6;
@@ -727,7 +726,8 @@ static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, float pl[
             int nd = 0;
             for (int k = 0; k < np; k++) {
                 const struct gpu_mesh_vertex *p = &src[k], *q = &src[(k + 1) % np];
-                float dp = dot4(row, p->p), dq = dot4(row, q->p);
+                const float bias = plane == 0 ? 1e-6f : 0.0f;
+                float dp = dot4(row, p->p) - bias, dq = dot4(row, q->p) - bias;
                 if (dp >= 0)
                     dst[nd++] = *p;
                 if ((dp >= 0) != (dq >= 0) && dp - dq != 0)
@@ -859,12 +859,15 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         memcpy(o[i].n, m->nrm[i], sizeof o[i].n);
         o[i].st[0] = m->st[i][0];
         o[i].st[1] = m->st[i][1];
-        /* written so that NaN fails: a non-finite vertex takes the clipping path, which drops it */
-        for (int k = 0; k < npl && inside; k++)
-            if (!(dot4(pl[k], o[i].p) >= 0))
+        /* the planes of mesh_planes, from clip x, y and w; written so that NaN fails (a
+         * non-finite vertex takes the clipping path, which drops it) */
+        if (inside) {
+            float cx = dot4(u.pos[0], o[i].p), cy = dot4(u.pos[1], o[i].p), cw = dot4(u.pos[3], o[i].p);
+            float g = GUARD * cw;
+            if (!(cw > 1e-6f && cx <= g && -cx <= g && cy <= g && -cy <= g) ||
+                (m->has_near && !(dot4(m->near, o[i].p) >= 0)))
                 inside = 0;
-        if (!finite4(o[i].p))
-            inside = 0;
+        }
     }
     if (!inside) { /* cut at the planes, behind the batch's own vertices */
         int room = mcap - mvn - 2 - m->n;

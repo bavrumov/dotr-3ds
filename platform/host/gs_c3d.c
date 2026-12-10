@@ -91,7 +91,9 @@ static void barrier(void)
 {
     WD("barrier");
     flush_vbo();
-    C3D_FrameSplit(0);
+    /* GX_CMDLIST_FLUSH: write the command list out of the CPU cache first (C3D_FrameEnd does).
+     * Without it the GPU read part of a stale list and hung, at the first mid-frame barriers. */
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
     u64 t0 = svcGetSystemTick();
     gxCmdQueueRun(QUEUE);
     gxCmdQueueWait(QUEUE, -1);
