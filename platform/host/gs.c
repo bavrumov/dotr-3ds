@@ -134,9 +134,44 @@ static inline uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
     return (block * 512 + col) & 0x7fffff;
 }
 
+/* Deferred uploads (trx_defer): a page whose upload has not been written to VRAM yet holds the
+ * index + 1 of its record in pend[]. Anything that reads or writes raw VRAM calls PX_NEED (or
+ * pend_need) first, which writes the upload out. npend counts pending pages, so the check costs
+ * one load while nothing is pending. */
+static uint16_t pend[512];
+static unsigned npend;
+static void pend_need(unsigned page);
+static inline uint32_t px_word(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y)
+{
+    switch (psm) {
+    case PSMZ32: case PSMZ24: return addr32(bp, bw, x, y, 24);
+    case PSMCT16: return addr16(bp, bw, x, y, 0, 0) >> 1;
+    case PSMCT16S: return addr16(bp, bw, x, y, 1, 0) >> 1;
+    case PSMZ16: return addr16(bp, bw, x, y, 0, 24) >> 1;
+    case PSMZ16S: return addr16(bp, bw, x, y, 1, 24) >> 1;
+    case PSMT8: return addr8(bp, bw, x, y) >> 2;
+    case PSMT4: return addr4(bp, bw, x, y) >> 3;
+    default: return addr32(bp, bw, x, y, 0);
+    }
+}
+#define PX_NEED(bp, bw, psm, x, y)                                                                 \
+    do {                                                                                           \
+        if (npend) {                                                                               \
+            unsigned pg_ = (px_word(bp, bw, psm, x, y) >> 11) & 511;                               \
+            if (pend[pg_])                                                                         \
+                pend_need(pg_);                                                                    \
+        }                                                                                          \
+    } while (0)
+#define PAGE_NEED(pg)                                                                              \
+    do {                                                                                           \
+        if (npend && pend[(pg) & 511])                                                             \
+            pend_need((pg) & 511);                                                                 \
+    } while (0)
+
 /* Raw pixel value of (x, y) in format psm (indices for T8/T4, 0x00ffffff for 24-bit). */
 static uint32_t read_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y)
 {
+    PX_NEED(bp, bw, psm, x, y);
     switch (psm) {
     case PSMCT32: return vram[addr32(bp, bw, x, y, 0)];
     case PSMZ32: return vram[addr32(bp, bw, x, y, 24)];
@@ -160,6 +195,7 @@ static uint32_t read_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint
 
 static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v)
 {
+    PX_NEED(bp, bw, psm, x, y);
     uint32_t *w, i, old;
     switch (psm) {
     case PSMCT32: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = v; break;
@@ -272,6 +308,7 @@ static void load_clut(uint64_t tex0)
             y = (uint32_t)i >> 3;
         }
         uint32_t bw = csm ? bits(r.texclut, 0, 6) : 1;
+        PX_NEED(cbp, bw, cpsm == PSMCT32 || cpsm == PSMCT24 ? PSMCT32 : cpsm, x, y);
         if (cpsm == PSMCT32 || cpsm == PSMCT24) {
             uint32_t idx = n == 256 ? (uint32_t)i : ((csa & 15) * 16 + (uint32_t)i) & 255;
             uint32_t c = vram[addr32(cbp, bw, x, y, 0)];
@@ -324,6 +361,7 @@ static void trx_ct32(const uint32_t *q, int words)
             do {
                 uint32_t x = (trx.x0 + trx.x) & 2047;
                 uint32_t base = (rowpage + (x >> 6) * 32 + brow[(x >> 3) & 7]) * 64;
+                PAGE_NEED(base >> 11);
                 uint32_t *w = &vram[(base + coff) & 0xfffff];
                 uint32_t diff = (w[0] ^ q[0]) | (w[1] ^ q[1]) | (w[4] ^ q[2]) | (w[5] ^ q[3]) |
                                 (w[8] ^ q[4]) | (w[9] ^ q[5]) | (w[12] ^ q[6]) | (w[13] ^ q[7]);
@@ -352,6 +390,7 @@ static void trx_ct32(const uint32_t *q, int words)
         uint32_t block = trx.bp + page * 32 + block32[(y >> 3) & 3][((x & 2047) >> 3) & 7];
         const uint8_t *col = column32[y & 7];
         uint32_t base = block * 64;
+        PAGE_NEED(base >> 11);
         uint32_t diff = 0;
         for (int i = 0; i < run; i++) {
             uint32_t *w = &vram[(base + col[(x + (uint32_t)i) & 7]) & 0xfffff];
@@ -385,6 +424,7 @@ static void trx_ct32(const uint32_t *q, int words)
         if (len > total - pi)                                                                      \
             len = total - pi;                                                                      \
         SETUP                                                                                      \
+        PAGE_NEED(page);                                                                           \
         uint32_t dirty = 0;                                                                        \
         for (uint32_t j = 0; j < len; j++, pi++) {                                                 \
             uint32_t xx = (x + j) & (SPAN - 1);                                                    \
@@ -499,19 +539,13 @@ static uint32_t trx_gens(void)
     return sum;
 }
 
-static void trx_data(const uint32_t *q, int words)
+/* Two running sums (Fletcher style: the second weighs each word by its position): adds only,
+ * so the loop runs at memory speed on the ARM11, where multiply chains cost more than the writes
+ * they saved. Four lanes, folded at the end. */
+static void upload_hash(const uint32_t *q, uint32_t n, uint32_t *h1, uint32_t *h2)
 {
-    if (!gs_upload_skip || !trx.active || trx.x || trx.y || !trx_need || (uint32_t)words < trx_need) {
-        trx_write(q, words);
-        return;
-    }
-    const char *was = wd_where;
-    WD("upload hash");
-    /* Two running sums (Fletcher style: the second weighs each word by its position): adds only,
-     * so the loop runs at memory speed on the ARM11, where the earlier multiply chains cost more
-     * than the writes they saved. Four lanes, folded at the end. */
     uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, i = 0;
-    for (; i + 4 <= trx_need; i += 4) {
+    for (; i + 4 <= n; i += 4) {
         __builtin_prefetch(q + i + 32);
         a0 += q[i];
         a1 += q[i + 1];
@@ -522,12 +556,161 @@ static void trx_data(const uint32_t *q, int words)
         b2 += a2;
         b3 += a3;
     }
-    for (; i < trx_need; i++) {
+    for (; i < n; i++) {
         a0 += q[i];
         b0 += a0;
     }
-    uint32_t h1 = a0 ^ (a1 * 3u) ^ (a2 * 5u) ^ (a3 * 7u) ^ trx_need;
-    uint32_t h2 = b0 + (b1 << 7 | b1 >> 25) + (b2 << 14 | b2 >> 18) + (b3 << 21 | b3 >> 11);
+    *h1 = a0 ^ (a1 * 3u) ^ (a2 * 5u) ^ (a3 * 7u) ^ n;
+    *h2 = b0 + (b1 << 7 | b1 >> 25) + (b2 << 14 | b2 >> 18) + (b3 << 21 | b3 >> 11);
+}
+
+/* ---- deferred uploads ----
+ * The game streams most of its textures through the same VRAM pages every frame (about 1 MB a
+ * frame in 3D scenes): A, draw, B, draw, A, ... Writing them is the largest CPU cost on the 3DS,
+ * yet the GPU texture cache already holds what they decode to. So an upload that covers whole
+ * pages, from main RAM, is not written: its pages are marked pending, with an id for each that
+ * stands for its contents in the texture cache (gs_hw_page_id), and their generations move as a
+ * write would move them. The data is written when something needs the raw VRAM (a texture decode,
+ * a CLUT load, a transfer or draw touching the page), from the game's buffer, after checking that
+ * the buffer still holds the same data (upload_hash); if it does not, the page keeps what it had
+ * and the loss is counted. */
+int gs_upload_defer = 1;
+#define PREC 256
+static struct prec {
+    uint32_t bp, bw, psm, x0, y0, w, h, pw, ph, words, h1, h2, refs;
+    const uint32_t *src;
+} prec[PREC];
+
+static int psm_page(uint32_t psm, uint32_t *pw, uint32_t *ph)
+{
+    switch (psm) {
+    case PSMCT32: *pw = 64; *ph = 32; return 1;
+    case PSMCT16: *pw = 64; *ph = 64; return 1;
+    case PSMT8: *pw = 128; *ph = 64; return 1;
+    case PSMT4: *pw = 128; *ph = 128; return 1;
+    default: return 0;
+    }
+}
+
+static unsigned prec_page(const struct prec *r, uint32_t px, uint32_t py)
+{
+    return (r->bp / 32 + py * (r->bw * 64 / r->pw) + px) & 511;
+}
+
+static uint64_t prec_id(const struct prec *r, uint32_t k)
+{
+    uint64_t z = ((uint64_t)r->h1 << 32 | r->h2) ^ ((uint64_t)r->w << 48 | (uint64_t)r->h << 32 | r->psm << 24 | k);
+    z += 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static void pend_drop(unsigned p)
+{
+    struct prec *r = &prec[pend[p] - 1];
+    pend[p] = 0;
+    npend--;
+    r->refs--;
+}
+
+void gs_page_need(unsigned p)
+{
+    PAGE_NEED(p);
+}
+
+/* Write out every page still pending on page p's record. */
+static void pend_need(unsigned p)
+{
+    unsigned ri = pend[p] - 1u;
+    struct prec *r = &prec[ri];
+    uint32_t h1, h2;
+    upload_hash(r->src, r->words, &h1, &h2);
+    int ok = h1 == r->h1 && h2 == r->h2;
+    int bpp = psm_bits(r->psm);
+    typeof(trx) saved = trx;
+    uint32_t k = 0;
+    for (uint32_t py = r->y0 / r->ph; py < (r->y0 + r->h) / r->ph; py++)
+        for (uint32_t px = r->x0 / r->pw; px < (r->x0 + r->w) / r->pw; px++, k++) {
+            unsigned pg = prec_page(r, px, py);
+            if (pend[pg] != ri + 1)
+                continue;
+            pend_drop(pg);
+            if (!ok) {
+                gs_upload_stats.lost++;
+                continue;
+            }
+            gs_upload_stats.written_out++;
+            for (uint32_t row = 0; row < r->ph; row++) {
+                uint32_t y = py * r->ph + row, x = px * r->pw;
+                trx.active = 1;
+                trx.bp = r->bp, trx.bw = r->bw, trx.psm = r->psm;
+                trx.x0 = x, trx.y0 = y, trx.w = r->pw, trx.h = 1, trx.x = trx.y = 0;
+                trx.acc = 0, trx.acc_bits = 0;
+                uint32_t off = ((y - r->y0) * r->w + (x - r->x0)) * (uint32_t)bpp / 32;
+                trx_write_(r->src + off, (int)(r->pw * (uint32_t)bpp / 32));
+            }
+            gs_hw_page_id(pg, prec_id(r, k)); /* the write moved its generation */
+        }
+    trx = saved;
+}
+
+static int in_ram(const uint32_t *q, uint32_t words)
+{
+    const uint8_t *ram = dotr_ptr(0, 1), *b = (const uint8_t *)q;
+    static int ok = -1;
+    if (ok < 0) /* RAM must be one block for the check below */
+        ok = dotr_ptr(0x01000000u, 1) == ram + 0x01000000u;
+    return ok && b >= ram && b + (size_t)words * 4 <= ram + (32u << 20);
+}
+
+/* Defer the current transfer if it covers whole pages from main RAM. Returns 1 if deferred. */
+static int trx_defer(const uint32_t *q, uint32_t h1, uint32_t h2)
+{
+    uint32_t pw, ph;
+    if (!gs_upload_defer || trx.acc_bits || !psm_page(trx.psm, &pw, &ph))
+        return 0;
+    if (trx.bp % 32 || trx.x0 % pw || trx.y0 % ph || !trx.w || !trx.h || trx.w % pw || trx.h % ph ||
+        trx.bw * 64 / pw == 0 || trx.x0 + trx.w > trx.bw * 64 || trx.y0 + trx.h > 2048 || !in_ram(q, trx_need))
+        return 0;
+    if ((trx.w / pw) * (trx.h / ph) > 256)
+        return 0;
+    int ri = -1;
+    for (int i = 0; i < PREC; i++)
+        if (!prec[i].refs) {
+            ri = i;
+            break;
+        }
+    if (ri < 0)
+        return 0;
+    struct prec *r = &prec[ri];
+    r->bp = trx.bp, r->bw = trx.bw, r->psm = trx.psm, r->x0 = trx.x0, r->y0 = trx.y0, r->w = trx.w, r->h = trx.h;
+    r->pw = pw, r->ph = ph, r->words = trx_need, r->h1 = h1, r->h2 = h2, r->src = q, r->refs = 0;
+    uint32_t k = 0;
+    for (uint32_t py = r->y0 / ph; py < (r->y0 + r->h) / ph; py++)
+        for (uint32_t px = r->x0 / pw; px < (r->x0 + r->w) / pw; px++, k++) {
+            unsigned pg = prec_page(r, px, py);
+            if (pend[pg])
+                pend_drop(pg); /* covered whole: the older upload no longer matters */
+            pend[pg] = (uint16_t)(ri + 1);
+            npend++;
+            r->refs++;
+            gs_page_gen[pg]++;
+            gs_hw_page_id(pg, prec_id(r, k));
+        }
+    return 1;
+}
+
+static void trx_data(const uint32_t *q, int words)
+{
+    if (!gs_upload_skip || !trx.active || trx.x || trx.y || !trx_need || (uint32_t)words < trx_need) {
+        trx_write(q, words);
+        return;
+    }
+    const char *was = wd_where;
+    WD("upload hash");
+    uint32_t h1, h2;
+    upload_hash(q, trx_need, &h1, &h2);
     uint32_t slot = (uint32_t)(((trx_key[0] ^ trx_key[1] * 31u ^ trx_key[2] * 131u) * 0x9e3779b97f4a7c15ull) >> 54) &
                     (UPC - 1);
     gs_upload_stats.transfers++;
@@ -541,7 +724,13 @@ static void trx_data(const uint32_t *q, int words)
         return;
     }
     WD(was);
-    trx_write(q, words);
+    if (trx_defer(q, h1, h2)) {
+        trx.active = 0;
+        gs_upload_stats.deferred++;
+        gs_upload_stats.deferred_words += trx_need;
+    } else {
+        trx_write(q, words);
+    }
     memcpy(upc[slot].key, trx_key, sizeof trx_key);
     upc[slot].h1 = h1;
     upc[slot].h2 = h2;
@@ -1284,21 +1473,29 @@ static inline uint32_t unpack_elem(const uint8_t *d, uint32_t k, uint32_t vl, in
 }
 
 unsigned gs_unpack_kinds[64][4]; /* debug: UNPACK counts by format, [fmt][masked|usn<<1] */
-static void vif_unpack(void)
+unsigned long long gs_unpack_skipped; /* UNPACKs of batch data left out on undrawn frames */
+static void vif_unpack(const uint32_t *data, uint32_t got)
 {
     uint32_t cmd = vif.cmd >> 24 & 0x7f, imm = vif.cmd & 0xffff, num = (vif.cmd >> 16) & 0xff;
+    /* A frame that is not drawn decodes no VU1 batches (vif_mscal), so their data (sent relative
+     * to TOPS, the double buffer) is not needed; constants and matrices at fixed addresses still
+     * go in. */
+    if ((imm & 0x8000) && !gs_draw && gs_vu1_hle && !gs_vu1 && !gs_vu1_check) {
+        gs_unpack_skipped++;
+        return;
+    }
     gs_unpack_kinds[cmd & 0xf][((cmd >> 4) & 1) | ((imm >> 13) & 2)]++;
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, masked = cmd & 0x10;
     uint32_t addr = imm & 0x3ff, usn = (imm >> 14) & 1;
     if (imm & 0x8000)
         addr += vif.tops;
     uint32_t cl = vif.cl, wl = vif.wl ? vif.wl : 1;
-    const uint8_t *d = (const uint8_t *)vif.buf;
+    const uint8_t *d = (const uint8_t *)data;
     uint32_t elems = vn + 1, k = 0; /* element index into the stream */
     /* Fast path for what the game sends (V4-32, V3-32, V3-16; no mask, no row addition, no
      * filling): straight copies. cyc and blk count i % wl and i / wl (the ARM11 has no divide). */
     if (!masked && vif.mode == 0 && cl >= wl && vl <= 1 && (vn == 2 || vn == 3)) {
-        uint32_t avail = vif.got * 32 / (32u >> vl); /* elements in the stream */
+        uint32_t avail = got * 32 / (32u >> vl); /* elements in the stream */
         uint32_t cyc = 0, row = addr;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t *m = (uint32_t *)(vu1_mem + (((row + cyc) & 0x3ffu) << 4));
@@ -1361,7 +1558,7 @@ static void vif_unpack(void)
                     v[2] = v[0];
                     v[3] = v[1];
                 } else if (vn == 2) { /* V3: w is whatever follows in the stream */
-                    uint32_t avail = vif.got * 32 / (32u >> vl);
+                    uint32_t avail = got * 32 / (32u >> vl);
                     v[3] = k + 3 < avail ? unpack_elem(d, k + 3, vl, (int)usn) : 0;
                 }
                 k += elems;
@@ -1396,7 +1593,7 @@ static void vif_finish(void)
     uint32_t cmd = (vif.cmd >> 24) & 0x7f, imm = vif.cmd & 0xffff;
     if ((cmd & 0x60) == 0x60) {
         WD("vif unpack");
-        vif_unpack();
+        vif_unpack(vif.buf, vif.got);
         WD("gs");
     } else if (cmd == 0x4a) { /* MPG */
         uint32_t pairs = vif.got / 2;
@@ -1493,6 +1690,14 @@ static void send(int vif1, const uint32_t *q, uint32_t qwc)
             gif_feed(&path2, q + i, qw);
             i += qw * 4;
             vif.direct -= qw * 4;
+        } else if (vif.need && !vif.direct && !vif.got && n - i >= vif.need && ((vif.cmd >> 24) & 0x60) == 0x60) {
+            /* a whole UNPACK in this packet: straight from it, without the copy into vif.buf */
+            WD("vif unpack");
+            vif.got = vif.need;
+            vif_unpack(q + i, vif.need);
+            WD("gs");
+            i += vif.need;
+            vif.need = vif.got = 0;
         } else if (vif.need && !vif.direct) { /* command data (UNPACK, MPG, ...): bulk copy */
             uint32_t k = vif.need - vif.got < n - i ? vif.need - vif.got : n - i;
             memcpy(&vif.buf[vif.got], q + i, k * 4);

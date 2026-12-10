@@ -28,8 +28,13 @@ extern int gs_draw;
 extern int gs_upload_skip;
 struct gs_upload_stats {
     unsigned long long transfers, words, skipped, skipped_words; /* transfers that came in one piece */
+    /* deferred (not written to VRAM until something reads it raw), pages written out later, pages
+     * whose source had changed by then (left stale) */
+    unsigned long long deferred, deferred_words, written_out, lost;
 };
 extern struct gs_upload_stats gs_upload_stats;
+/* 1: whole-page uploads from main RAM are deferred (see trx_defer in gs.c) */
+extern int gs_upload_defer;
 
 extern int gs_vu1;
 /* 1: VU1 batches go to the GPU's vertex shader (vu1_hle.c, gs_hw.c); used when gs_vu1 is 0. */

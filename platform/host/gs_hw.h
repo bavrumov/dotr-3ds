@@ -38,6 +38,10 @@ extern void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, co
 
 /* VU1 batches (vu1_hle.c) for the GPU's vertex shader; set by gs_hw_init. */
 struct vu1_mesh;
+/* Deferred uploads: gs.c names a page's contents with an id (its texture-cache identity) without
+ * writing it, and gs_hw.c asks for the real contents before hashing a page. */
+void gs_hw_page_id(unsigned page, uint64_t id);
+void gs_page_need(unsigned page);
 extern void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 
 #endif

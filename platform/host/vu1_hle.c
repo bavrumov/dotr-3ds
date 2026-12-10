@@ -83,9 +83,22 @@ static void rigid_vertex(uint32_t a, int i)
     vp[i][3] = 1.0f;
 }
 
+int vu1_hle_lazy = 1; /* gs_hw.c converts rigid batches itself */
+
+void vu1_hle_fill(const struct vu1_mesh *m)
+{
+    if (!m->lazy)
+        return;
+    for (int i = 0; i < m->n; i++)
+        rigid_vertex(m->vaddr + 3u * (uint32_t)i, i);
+    ((struct vu1_mesh *)m)->lazy = 0;
+}
+
 static void header(struct vu1_mesh *m, uint32_t a)
 {
     m->has_near = 0;
+    m->lazy = 0;
+    m->vaddr = 0;
     const uint32_t *h = (const uint32_t *)qi(a);
     m->tag_lo = (uint64_t)h[0] | (uint64_t)h[1] << 32;
     m->tag_hi = (uint64_t)h[2] | (uint64_t)h[3] << 32;
@@ -162,8 +175,10 @@ static void run_030(uint32_t a, void (*draw)(const struct vu1_mesh *))
         } else {
             if (blk != 0x7fff)
                 load_block(blk, 1);
-            for (int i = 0; i < m.n; i++)
-                rigid_vertex(a + 3u * (uint32_t)i, i);
+            m.lazy = 1;
+            m.vaddr = a;
+            if (!vu1_hle_lazy)
+                vu1_hle_fill(&m);
             a += 3u * (uint32_t)m.n;
             const float *k22 = qf(61);
             memcpy(m.m, R.cols, sizeof m.m);
@@ -200,8 +215,10 @@ static int run_1a4(uint32_t a, void (*draw)(const struct vu1_mesh *))
         a++;
         if (blk != 0x7fff)
             load_block(blk, 1);
-        for (int i = 0; i < m.n; i++)
-            rigid_vertex(a + 3u * (uint32_t)i, i);
+        m.lazy = 1;
+        m.vaddr = a;
+        if (!vu1_hle_lazy)
+            vu1_hle_fill(&m);
         a += 3u * (uint32_t)m.n;
         const float *k22 = qf(61);
         for (int i = 0; i < 4; i++) /* compose: column i of P M */
@@ -305,7 +322,10 @@ void vu1_hle_check_begin(int pc)
 {
     chk_nb = chk_nv = chk_next = 0;
     chk_pc = pc == 0 ? (qi(0)[0] & 0xffff) : pc;
+    int lazy = vu1_hle_lazy;
+    vu1_hle_lazy = 0;
     vu1_hle_run(pc, chk_collect);
+    vu1_hle_lazy = lazy;
 }
 
 static int fclose_(float a, float b)

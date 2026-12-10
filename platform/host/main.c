@@ -246,6 +246,13 @@ static void gs_report(void)
     printf("[gs] uploads: %llu transfers, %.1f MB; skipped as identical: %llu (%.1f MB)\n",
            gs_upload_stats.transfers, (double)gs_upload_stats.words * 4 / 1048576.0, gs_upload_stats.skipped,
            (double)gs_upload_stats.skipped_words * 4 / 1048576.0);
+    {
+        extern unsigned long long gs_unpack_skipped;
+        printf("[gs] deferred uploads: %llu (%.1f MB); pages written out later %llu, lost %llu (source changed); "
+               "batch UNPACKs skipped on undrawn frames %llu\n",
+               gs_upload_stats.deferred, (double)gs_upload_stats.deferred_words * 4 / 1048576.0,
+               gs_upload_stats.written_out, gs_upload_stats.lost, gs_unpack_skipped);
+    }
     if (gs_vu1_check)
         vu1_hle_check_report();
     {
@@ -970,6 +977,8 @@ static int run(int argc, char **argv)
         gs_fast_uploads = 0;
     if (getenv("DOTR_VU1_CHECK")) /* compare the VU1 fast path's decoding with the interpreter */
         gs_vu1_check = 1;
+    if (getenv("DOTR_NO_DEFER")) /* compare: write every upload at once */
+        gs_upload_defer = 0;
     if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
         gs_vu1 = 0;
         gs_vu1_hle = 1;

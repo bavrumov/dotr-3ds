@@ -13,6 +13,7 @@
  * vertices and textures, so blending and the alpha test see 1.0 where the GS does. */
 #include "gs_gpu.h"
 #include "gs_hw.h"
+#include "vu1.h"
 #include "vu1_hle.h"
 #include "watchdog.h"
 
@@ -100,10 +101,18 @@ static uint64_t page_hash[512];
 static uint32_t page_hash_gen[512];
 static uint8_t page_hashed[512];
 
+void gs_hw_page_id(unsigned p, uint64_t id)
+{
+    page_hash[p] = id;
+    page_hash_gen[p] = gs_page_gen[p];
+    page_hashed[p] = 1;
+}
+
 static uint64_t hash_page(unsigned p)
 {
     if (page_hashed[p] && page_hash_gen[p] == gs_page_gen[p])
         return page_hash[p];
+    gs_page_need(p);
     const uint32_t *w = gs_vram_words + p * 2048;
     uint32_t h0 = 0x811c9dc5u, h1 = 0x1234567u;
     for (int i = 0; i < 2048; i += 2) {
@@ -770,6 +779,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     if (mskip && (mskip == 2) == m->has_near)
         return;
     if (mlog) {
+        vu1_hle_fill(m);
         struct vu1_hle_out v0;
         vu1_hle_vertex(m, 0, &v0);
         printf("[mesh] f%u kind %d n %d attr %03x frame %llx zbuf %llx test %llx v0 %d,%d z %u w %g near %d\n", frame_no,
@@ -784,7 +794,9 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     if (st.comb != GPU_COMB_COLOR) {
         uint32_t tw = 1u << bits(cx->tex0, 26, 4), th = 1u << bits(cx->tex0, 30, 4);
         float ulo = 1e30f, uhi = -1e30f, vlo = 1e30f, vhi = -1e30f;
-        for (int i = 0; i < m->n; i++) {
+        if (tw * th > 512u * 512u) /* the window comes from the coordinates */
+            vu1_hle_fill(m);
+        for (int i = 0; i < m->n && tw * th > 512u * 512u; i++) {
             float su = m->st[i][0] * (float)tw, tv = m->st[i][1] * (float)th;
             ulo = fminf(ulo, su); uhi = fmaxf(uhi, su);
             vlo = fminf(vlo, tv); vhi = fmaxf(vhi, tv);
@@ -854,7 +866,51 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     int inside = 1, count = m->n, prim = kind == 3 ? GPU_PRIM_TRIANGLES : kind == 4 ? GPU_PRIM_STRIP : GPU_PRIM_FAN;
     float pl[MESH_PLANES][4];
     int npl = mesh_planes(&u, m->has_near ? m->near : NULL, pl);
-    for (int i = 0; i < m->n; i++) {
+    if (m->lazy) {
+        /* rigid batch: integers straight from VU memory (ST ITOF12, normal, position ITOF0), and
+         * the planes tested at the corners of its bounding box (w = 1): inside them all, every
+         * vertex is */
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (int i = 0; i < m->n; i++) {
+            uint32_t a = m->vaddr + 3u * (uint32_t)i;
+            const int32_t *q0 = (const int32_t *)(vu1_mem + ((a & 0x3ffu) << 4));
+            const int32_t *q1 = (const int32_t *)(vu1_mem + (((a + 1) & 0x3ffu) << 4));
+            const int32_t *q2 = (const int32_t *)(vu1_mem + (((a + 2) & 0x3ffu) << 4));
+            struct gpu_mesh_vertex *v = &o[i];
+            v->st[0] = (float)q0[0] * (1.0f / 4096.0f);
+            v->st[1] = (float)q0[1] * (1.0f / 4096.0f);
+            v->n[0] = (float)q1[0];
+            v->n[1] = (float)q1[1];
+            v->n[2] = (float)q1[2];
+            for (int c = 0; c < 3; c++) {
+                float f = (float)q2[c];
+                v->p[c] = f;
+                if (f < lo[c])
+                    lo[c] = f;
+                if (f > hi[c])
+                    hi[c] = f;
+            }
+            v->p[3] = 1.0f;
+        }
+        for (int k = 0; k < 8 && inside; k++) {
+            float c4[4] = {k & 1 ? hi[0] : lo[0], k & 2 ? hi[1] : lo[1], k & 4 ? hi[2] : lo[2], 1.0f};
+            float cx = dot4(u.pos[0], c4), cy = dot4(u.pos[1], c4), cw = dot4(u.pos[3], c4);
+            float g = GUARD * cw;
+            if (!(cw > 1e-6f && cx <= g && -cx <= g && cy <= g && -cy <= g) ||
+                (m->has_near && !(dot4(m->near, c4) >= 0)))
+                inside = 0;
+        }
+        for (int i = 0; i < m->n && !inside; i++) { /* the box crosses a plane: per vertex */
+            float cx = dot4(u.pos[0], o[i].p), cy = dot4(u.pos[1], o[i].p), cw = dot4(u.pos[3], o[i].p);
+            float g = GUARD * cw;
+            if (!(cw > 1e-6f && cx <= g && -cx <= g && cy <= g && -cy <= g) ||
+                (m->has_near && !(dot4(m->near, o[i].p) >= 0)))
+                break;
+            if (i == m->n - 1)
+                inside = 1;
+        }
+    }
+    for (int i = 0; i < m->n && !m->lazy; i++) {
         memcpy(o[i].p, m->p[i], sizeof o[i].p);
         memcpy(o[i].n, m->nrm[i], sizeof o[i].n);
         o[i].st[0] = m->st[i][0];

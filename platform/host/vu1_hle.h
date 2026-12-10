@@ -38,7 +38,17 @@ struct vu1_mesh {
     /* the program's own clipper (0x1a4): it draws only where near . p >= 0 (view z >= VU 82.z) */
     int has_near;
     float near[4];
+    /* Lazy rigid batch (vu1_hle_lazy): p, nrm and st are not filled; the vertices are still in VU
+     * memory, 3 quadwords each from vaddr (ST ITOF12, normal, position as integers). A consumer
+     * that converts them itself reads them there; any other calls vu1_hle_fill first. */
+    int lazy;
+    uint32_t vaddr;
 };
+
+/* 1: rigid batches are handed over lazy (see vu1_mesh.lazy). gs.c sets it for gs_hw. */
+extern int vu1_hle_lazy;
+/* Fill p, nrm and st of a lazy batch (no-op otherwise). */
+void vu1_hle_fill(const struct vu1_mesh *m);
 
 /* Decode one MSCAL at pc (0: the dispatcher) and hand each batch to draw, in kick order.
  * Returns 0 when the program is not one the fast path knows (nothing drawn). */
