@@ -199,7 +199,7 @@ static void apply_state(const struct gpu_state *st)
     }
     C3D_AlphaTest(st->afunc != GPU_T_ALWAYS, tests[st->afunc], st->aref);
     C3D_DepthTest(true, tests[st->zfunc],
-                  (GPU_WRITEMASK)((st->cwrite ? GPU_WRITE_COLOR : 0) | (st->zwrite ? GPU_WRITE_DEPTH : 0)));
+                  (GPU_WRITEMASK)((st->cwrite & GPU_WRITE_COLOR) | (st->zwrite ? GPU_WRITE_DEPTH : 0)));
 }
 
 static void draw(const struct gpu_state *st, int first, int count)
@@ -254,6 +254,163 @@ static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u,
 
 static void sync(void) { barrier(); }
 
+/* ---- render-to-texture ----
+ * An off-screen target is a 256 x 512 RGBA8 texture in VRAM with its own depth buffer, drawn on
+ * through a 240 x 400 viewport exactly like the (rotated) screen. Where a pixel of the screen's
+ * layout lands in the texture is measured once at start-up (rt_calibrate: draw known rectangles,
+ * read the texels back) rather than assumed: the mapping from screen pixel x, y to texel column and
+ * row (in gs_c3d.c's own texture layout, row 0 first) is affine and kept in rtm. */
+struct crt {
+    struct ctex t; /* first: sampled as a texture */
+    C3D_RenderTarget *rt;
+    int fresh; /* not cleared yet */
+};
+#define RT_TW 256
+#define RT_TH 512
+static float rtm[6]; /* column = rtm[0] + rtm[1] x + rtm[2] y; row = rtm[3] + rtm[4] x + rtm[5] y */
+static int rt_ok;
+static struct crt *rt_spare; /* the calibration's target, handed out first */
+static struct crt *rt_bound;
+
+static struct crt *rt_alloc(void)
+{
+    struct crt *r = calloc(1, sizeof *r);
+    if (!r)
+        return NULL;
+    if (!C3D_TexInitVRAM(&r->t.tex, RT_TW, RT_TH, GPU_RGBA8)) {
+        free(r);
+        return NULL;
+    }
+    r->t.fmt = GPU_FMT_RGBA8;
+    r->rt = C3D_RenderTargetCreateFromTex(&r->t.tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+    if (!r->rt) {
+        C3D_TexDelete(&r->t.tex);
+        free(r);
+        return NULL;
+    }
+    r->fresh = 1;
+    return r;
+}
+
+static void put_rect(struct gpu_vertex *o, float x0, float y0, float x1, float y1, u32 abgr)
+{
+    const float xy[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
+    for (int i = 0; i < 6; i++) {
+        o[i].x = xy[i][0];
+        o[i].y = xy[i][1];
+        o[i].z = 0.5f;
+        o[i].w = 1.0f;
+        o[i].s = o[i].t = 0;
+        memcpy(o[i].rgba, &abgr, 4);
+    }
+}
+
+/* Bounding box of the texels matching (want: 1 red, 2 blue or red) */
+static void rt_box(const u32 *px, int want, int box[4])
+{
+    box[0] = box[2] = 1 << 30;
+    box[1] = box[3] = -1;
+    for (int row = 0; row < RT_TH; row++)
+        for (int col = 0; col < RT_TW; col++) {
+            u32 p = px[((u32)(row >> 3) * (RT_TW / 8) + (u32)(col >> 3)) * 64 + morton((u32)col & 7, (u32)row & 7)];
+            int r = (int)(p >> 24) > 128, b = (int)((p >> 8) & 255) > 128; /* stored as RRGGBBAA */
+            if (want == 1 ? !r : !(r || b))
+                continue;
+            if (col < box[0]) box[0] = col;
+            if (col > box[1]) box[1] = col;
+            if (row < box[2]) box[2] = row;
+            if (row > box[3]) box[3] = row;
+        }
+}
+
+static void rt_calibrate(void)
+{
+    struct crt *r = rt_alloc();
+    if (!r) {
+        printf("[gpu] render-to-texture: no VRAM for a target\n");
+        return;
+    }
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_RenderTargetClear(r->rt, C3D_CLEAR_ALL, 0, 0);
+    C3D_FrameDrawOn(r->rt);
+    C3D_SetViewport(0, 0, 240, 400);
+    struct gpu_state st;
+    memset(&st, 0, sizeof st);
+    st.comb = GPU_COMB_COLOR;
+    st.afunc = GPU_T_ALWAYS;
+    st.zfunc = GPU_T_ALWAYS;
+    st.cwrite = 15;
+    put_rect(&vbo[0], 0, 0, GPU_W, GPU_H, 0xffff0000u); /* blue, everywhere */
+    put_rect(&vbo[6], 0, 0, 100, 60, 0xff0000ffu);      /* red, the top left corner */
+    draw(&st, 0, 12);
+    flush_vbo();
+    C3D_FrameEnd(0);
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW); /* waits for the GPU to finish the frame above */
+    C3D_FrameEnd(0);
+    vbo_hi = 0;
+    GSPGPU_InvalidateDataCache(r->t.tex.data, r->t.tex.size);
+    int all[4], red[4];
+    rt_box(r->t.tex.data, 2, all);
+    rt_box(r->t.tex.data, 1, red);
+    int w = all[1] - all[0] + 1, h = all[3] - all[2] + 1;
+    int rw = red[1] - red[0] + 1, rh = red[3] - red[2] + 1;
+    printf("[gpu] render-to-texture calibration: screen at columns %d-%d rows %d-%d, corner at %d-%d / %d-%d\n",
+           all[0], all[1], all[2], all[3], red[0], red[1], red[2], red[3]);
+    if (abs(w - 240) > 2 || abs(h - 400) > 2 || abs(rw - 60) > 2 || abs(rh - 100) > 2) {
+        printf("[gpu] render-to-texture: unexpected layout, off\n");
+        return; /* the target stays allocated but unused */
+    }
+    /* columns follow y, rows follow x; the corner (small x, y) says which end is 0 */
+    int cup = red[0] - all[0] < all[1] - red[1], rup = red[2] - all[2] < all[3] - red[3];
+    rtm[0] = cup ? (float)all[0] : (float)(all[1] + 1);
+    rtm[1] = 0;
+    rtm[2] = cup ? 1.0f : -1.0f;
+    rtm[3] = rup ? (float)all[2] : (float)(all[3] + 1);
+    rtm[4] = rup ? 1.0f : -1.0f;
+    rtm[5] = 0;
+    printf("[gpu] render-to-texture: column = %g %+g y, row = %g %+g x\n", rtm[0], rtm[2], rtm[3], rtm[4]);
+    rt_ok = 1;
+    r->fresh = 1;
+    rt_spare = r;
+}
+
+static void *rt_create(void)
+{
+    if (!rt_ok)
+        return NULL;
+    if (rt_spare) {
+        struct crt *r = rt_spare;
+        rt_spare = NULL;
+        return r;
+    }
+    return rt_alloc();
+}
+
+static void rt_bind(void *p)
+{
+    struct crt *r = p;
+    if (rt_bound) /* write the target's framebuffer cache out before anything samples it */
+        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
+    rt_bound = r;
+    if (!r) {
+        C3D_FrameDrawOn(target);
+        return;
+    }
+    if (r->fresh) {
+        C3D_RenderTargetClear(r->rt, C3D_CLEAR_ALL, 0, 0);
+        r->fresh = 0;
+    }
+    C3D_FrameDrawOn(r->rt);
+    C3D_SetViewport(0, 0, 240, 400);
+}
+
+static void rt_coord(const void *p, float x, float y, float *s, float *t)
+{
+    (void)p;
+    *s = (rtm[0] + rtm[1] * x + rtm[2] * y) * (1.0f / RT_TW);
+    *t = (rtm[3] + rtm[4] * x + rtm[5] * y) * (1.0f / RT_TH);
+}
+
 /* Screenshots: the finished frame, copied out of VRAM before the next frame clears it, written
  * to the SD card as 240x400 RGBA (the render target's own rotated layout). */
 static int shot_wanted;
@@ -304,12 +461,15 @@ static void frame_begin(void)
         write_shot();
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000ff, 0);
     C3D_FrameDrawOn(target);
+    rt_bound = NULL;
     vbo_hi = 0;
     mvbo_hi = 0;
 }
 
 static void frame_end(void)
 {
+    if (rt_bound)
+        rt_bind(NULL);
     flush_vbo();
     if (shot_wanted && !shot_buf)
         queue_shot();
@@ -319,7 +479,8 @@ static void frame_end(void)
 }
 
 static const struct gpu_backend backend = {tex_create, tex_strip, tex_done, tex_delete, get_vbo,
-                                           draw, frame_begin, frame_end, sync, get_mesh_vbo, mesh_draw};
+                                           draw, frame_begin, frame_end, sync, get_mesh_vbo, mesh_draw,
+                                           rt_create, rt_bind, rt_coord};
 
 const struct gpu_backend *gs_c3d_backend(void)
 {
@@ -356,6 +517,7 @@ const struct gpu_backend *gs_c3d_backend(void)
     BufInfo_Add(&bufmesh, mvbo, sizeof *mvbo, 3, 0x210);
     bind_program(0);
     C3D_CullFace(GPU_CULL_NONE);
+    rt_calibrate();
     return &backend;
 }
 

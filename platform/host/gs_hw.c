@@ -379,10 +379,52 @@ static void map_blend(uint64_t alpha, struct gpu_state *st)
 #undef FACTOR
 }
 
-/* Off-screen frame buffers the game draws into (render-to-texture), FBP + 1; 0 ends the list.
- * Those draws are not translated yet, so draws that sample these buffers are skipped. */
+/* Off-screen frame buffers the game draws into that are not translated (FBP + 1; 0 ends the
+ * list): draws that sample them are skipped. */
 #define RTT_MAX 8
 static uint32_t rtt_fbp[RTT_MAX];
+
+/* Render-to-texture: the game's off-screen buffers of the display's width (FBW 10: FBP 280, a
+ * 640 x 448 buffer that the duel draws its monsters, hand cards and whole scenes into, then pastes
+ * onto the screen) are GPU render targets at the screen's scale, sampled where the game reads
+ * the buffer as a texture. Target 0 is the screen. */
+#define RT_MAX 2
+static struct {
+    uint32_t fbp, psm; /* psm: the format last drawn in */
+    void *hw;
+} rts[RT_MAX];
+static int map_rt_read; /* map_state: the target sampled (index + 1) */
+static int nrt, cur_rt;
+static uint32_t rt_zmax[RT_MAX + 1]; /* zmax_written per target (see there) */
+static int map_rt;       /* map_state's target for the draw (0: the screen) */
+static void *map_rt_tex; /* map_state: the draw samples this off-screen target */
+
+static void flush_draws(void);
+
+static int rt_find(uint32_t fbp, int create)
+{
+    for (int i = 0; i < nrt; i++)
+        if (rts[i].fbp == fbp)
+            return rts[i].hw ? i + 1 : 0;
+    if (!create || nrt == RT_MAX || !be->rt_create)
+        return 0;
+    rts[nrt].fbp = fbp;
+    rts[nrt].hw = be->rt_create();
+    nrt++;
+    return rts[nrt - 1].hw ? nrt : 0;
+}
+
+static void set_target(int rt)
+{
+    if (rt == cur_rt)
+        return;
+    flush_draws();
+    rt_zmax[cur_rt] = zmax_written;
+    zmax_written = rt_zmax[rt];
+    cur_rt = rt;
+    be->rt_bind(rt ? rts[rt - 1].hw : NULL);
+    gs_hw_stats.rt_switches++;
+}
 
 static const uint8_t atst_map[8] = {GPU_T_NEVER, GPU_T_ALWAYS, GPU_T_LESS, GPU_T_LEQUAL,
                                     GPU_T_EQUAL, GPU_T_GEQUAL, GPU_T_GREATER, GPU_T_NOTEQUAL};
@@ -391,10 +433,14 @@ static const uint8_t atst_map[8] = {GPU_T_NEVER, GPU_T_ALWAYS, GPU_T_LESS, GPU_T
 static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
 {
     memset(st, 0, sizeof *st);
+    map_rt = map_rt_read = 0;
+    map_rt_tex = NULL;
     uint32_t fbp = bits(cx->frame, 0, 9), fbw = bits(cx->frame, 16, 6);
-    /* The game's two display buffers (sceGsSetDefDBuff: 640 x 448 at FBP 0 and 70). Draws to other
-     * buffers (render-to-texture for 3D models) are not translated yet. */
-    if (fbw != 10 || (fbp != 0 && fbp != 70)) {
+    /* The game's two display buffers (sceGsSetDefDBuff: 640 x 448 at FBP 0 and 70) are the screen;
+     * other buffers of their width are render targets; the rest are not translated. */
+    if (fbw == 10 && fbp != 0 && fbp != 70)
+        map_rt = rt_find(fbp, 1);
+    if (fbw != 10 || (fbp != 0 && fbp != 70 && !map_rt)) {
         gs_hw_stats.offscreen++;
         if (bits(cx->frame, 32, 32) != 0xffffffffu) { /* remember the buffer: its contents are not real */
             int k = 0;
@@ -406,7 +452,16 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
         return 0;
     }
     int tme = bits(attr, 4, 1);
-    if (tme) { /* a texture read from such a buffer (glow and after-image passes) would show garbage */
+    if (tme && bits(cx->tex0, 0, 5) == 0 && bits(cx->tex0, 14, 6) == 10) { /* reads a render target */
+        int r = rt_find(bits(cx->tex0, 0, 14) >> 5, 0);
+        if (r) {
+            if (r == map_rt) /* itself */
+                return 0;
+            map_rt_tex = rts[r - 1].hw;
+            map_rt_read = r;
+        }
+    }
+    if (tme && !map_rt_tex) { /* a texture read from such a buffer (glow and after-image passes) would show garbage */
         uint32_t tpage = bits(cx->tex0, 0, 14) >> 5;
         for (int k = 0; k < RTT_MAX && rtt_fbp[k]; k++)
             if (rtt_fbp[k] == tpage + 1) {
@@ -438,7 +493,15 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
     st->zwrite = (uint8_t)(zte && !bits(cx->zbuf, 32, 1));
     st->zfunc = (uint8_t)(!zte || ztst == 1 ? GPU_T_ALWAYS : ztst == 0 ? GPU_T_NEVER
                                                             : ztst == 2 ? GPU_T_GEQUAL : GPU_T_GREATER);
-    st->cwrite = bits(cx->frame, 32, 32) != 0xffffffffu;
+    /* FBMSK: a channel all of whose bits are masked is not written (the duel's red backdrop in its
+     * off-screen buffer keeps the cleared alpha that way); partly masked ones are written */
+    uint32_t fbmsk = bits(cx->frame, 32, 32), fpsm = bits(cx->frame, 24, 6);
+    if (fpsm == PSMCT16 || fpsm == PSMCT16S) /* the bits a 16-bit pixel keeps */
+        st->cwrite = (uint8_t)(((fbmsk & 0xf8u) != 0xf8u) | ((fbmsk & 0xf800u) != 0xf800u) << 1 |
+                               ((fbmsk & 0xf80000u) != 0xf80000u) << 2 | ((fbmsk >> 31) == 0) << 3);
+    else
+        st->cwrite = (uint8_t)(((fbmsk & 0xffu) != 0xffu) | ((fbmsk & 0xff00u) != 0xff00u) << 1 |
+                               ((fbmsk & 0xff0000u) != 0xff0000u) << 2 | ((fbmsk >> 24) != 0xffu) << 3);
     st->afunc = GPU_T_ALWAYS;
     if (bits(test, 0, 1)) {
         uint32_t atst = bits(test, 1, 3), afail = bits(test, 12, 2);
@@ -459,6 +522,11 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
     }
     if (!st->cwrite && !st->zwrite)
         return 0;
+    if (map_rt) {
+        gs_hw_stats.rt_draws++;
+        rts[map_rt - 1].psm = bits(cx->frame, 24, 6);
+    }
+    set_target(map_rt);
     return 1;
 }
 
@@ -544,7 +612,34 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
 
     /* texture: the window the vertices' texel coordinates span; s, t relative to it */
     float s_[3] = {0, 0, 0}, t_[3] = {0, 0, 0}, w_[3] = {1, 1, 1};
-    if (st.comb != GPU_COMB_COLOR) {
+    if (st.comb != GPU_COMB_COLOR && map_rt_tex) {
+        /* texels are the target's pixels (TBW = FBW): to screen pixels, then the target's s, t */
+        int fst = bits(attr, 8, 1);
+        for (int i = 0; i < nv; i++) {
+            float u, t;
+            texel_of(v[i], fst, (float)(1u << bits(cx->tex0, 26, 4)), (float)(1u << bits(cx->tex0, 30, 4)), &u, &t,
+                     &w_[i]);
+            be->rt_coord(map_rt_tex, u * (GPU_W / 640.0f), t * (GPU_H / 448.0f), &s_[i], &t_[i]);
+        }
+        st.tex = map_rt_tex;
+        st.wrap_s = st.wrap_t = 0;
+        gs_hw_stats.rt_reads++;
+        /* A 16-bit buffer keeps one bit of alpha (A >= 0x80), read back through TEXA as TA1 or TA0.
+         * The target keeps full alpha (255 = 0x80); with TA0 = 0 the pixels whose bit is clear
+         * read as alpha 0, which an alpha test (the game's is A > 0) or the usual blend drops:
+         * here the test passes only texels at 1.0. */
+        uint32_t rpsm = rts[map_rt_read - 1].psm;
+        if ((rpsm == PSMCT16 || rpsm == PSMCT16S) && st.comb == GPU_COMB_MODULATE && bits(gs_reg_texa(), 0, 8) == 0) {
+            uint8_t thr = dbl(v[nv - 1]->rgba[3]); /* the result's alpha for a texel at 1.0 */
+            if (thr > 1)
+                thr--; /* a step of slack for the GPU's multiply */
+            if (thr && (st.afunc == GPU_T_ALWAYS ||
+                        ((st.afunc == GPU_T_GREATER || st.afunc == GPU_T_GEQUAL) && st.aref < thr))) {
+                st.afunc = GPU_T_GEQUAL;
+                st.aref = thr;
+            }
+        }
+    } else if (st.comb != GPU_COMB_COLOR) {
         int fst = bits(attr, 8, 1);
         uint32_t tw = 1u << bits(cx->tex0, 26, 4), th = 1u << bits(cx->tex0, 30, 4);
         if (tw > 1024) tw = 1024;
@@ -789,6 +884,10 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     }
     if (!map_state(cx, attr, &st))
         return;
+    if (map_rt_tex) { /* a mesh sampling a render target: not translated */
+        gs_hw_stats.rtt_skipped++;
+        return;
+    }
     struct gpu_mesh_unif u;
     memset(&u, 0, sizeof u);
     if (st.comb != GPU_COMB_COLOR) {
@@ -961,6 +1060,18 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         mesh_flush();
 }
 
+/* Draw what is batched (before the target or the GPU's state changes under it). */
+static void flush_draws(void)
+{
+    mesh_flush();
+    if (vn > batch_first) {
+        be->draw(&cur, batch_first, vn - batch_first);
+        gs_hw_stats.batches++;
+    }
+    batch_first = vn;
+    memset(&cur, 0xff, sizeof cur);
+}
+
 static void sync_gpu(void)
 {
     mesh_flush();
@@ -995,7 +1106,10 @@ void gs_hw_frame(void)
     frame_tex_bytes = 0;
     frame_no++;
     sync_no++;
-    be->frame_begin();
+    be->frame_begin(); /* binds the screen */
+    cur_rt = 0;
+    for (int i = 1; i <= RT_MAX; i++) /* off-screen depth carries over from earlier frames: unknown */
+        rt_zmax[i] = 0xffffffffu;
     vb = be->vbo(&vcap);
     vn = batch_first = 0;
     mvb = be->mesh_vbo ? be->mesh_vbo(&mcap) : NULL;
@@ -1010,7 +1124,10 @@ void gs_hw_init(const struct gpu_backend *backend)
     if (bud)
         tex_budget = (unsigned)atoi(bud) * 1024u;
     be = backend;
-    be->frame_begin();
+    be->frame_begin(); /* binds the screen */
+    cur_rt = 0;
+    for (int i = 1; i <= RT_MAX; i++) /* off-screen depth carries over from earlier frames: unknown */
+        rt_zmax[i] = 0xffffffffu;
     vb = be->vbo(&vcap);
     vn = batch_first = 0;
     mvb = be->mesh_vbo ? be->mesh_vbo(&mcap) : NULL;

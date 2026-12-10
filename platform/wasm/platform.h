@@ -35,6 +35,9 @@ DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);
  * 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2, 0x0010 triangle, 0x0020 circle, 0x0040 cross,
  * 0x0080 square. */
 DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
+/* Non-zero when the frame being built will be drawn. The host draws only some frames when the
+ * console is slow; on the others the game may leave out work that only feeds drawing. */
+DOTR_IMPORT(host_draw_wanted) int host_draw_wanted(void);
 /* A DMA transfer from memory on the channel whose registers start at chan (0x10009000 VIF1,
  * 0x1000a000 GIF): qwc quadwords at addr, or with qwc 0 a source chain whose first tag is at addr.
  * The host walks it and draws what reaches the GS. */

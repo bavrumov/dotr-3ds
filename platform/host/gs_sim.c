@@ -14,8 +14,10 @@ struct stex {
     uint32_t *px; /* 0xAABBGGRR, row 0 at t = 0 */
 };
 
-static uint32_t color[GPU_W * GPU_H], shown[GPU_W * GPU_H];
-static float depth[GPU_W * GPU_H];
+static uint32_t screen[GPU_W * GPU_H], shown[GPU_W * GPU_H];
+static float screen_depth[GPU_W * GPU_H];
+static uint32_t *color = screen; /* the bound target: the screen or an off-screen one */
+static float *depth = screen_depth;
 static struct gpu_vertex vbo[60000];
 
 static void *tex_create(int w, int h, int fmt)
@@ -228,7 +230,7 @@ static void triangle(const struct gpu_state *st, const struct gpu_vertex *v)
             }
             uint32_t o = 0;
             for (int k = 0; k < 4; k++)
-                o |= (uint32_t)lroundf(clamp01(out[k]) * 255) << (k * 8);
+                o |= (uint32_t)(st->cwrite >> k & 1 ? lroundf(clamp01(out[k]) * 255) : (long)((d >> (k * 8)) & 255)) << (k * 8);
             color[i] = o;
         }
 }
@@ -358,16 +360,49 @@ static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u,
 
 static void frame_begin(void)
 {
+    color = screen;
+    depth = screen_depth;
     for (int i = 0; i < GPU_W * GPU_H; i++) {
         color[i] = 0xff000000u;
         depth[i] = 0;
     }
 }
 
-static void frame_end(void) { memcpy(shown, color, sizeof shown); }
+static void frame_end(void) { memcpy(shown, screen, sizeof shown); }
+
+/* Off-screen targets: a texture whose texels are the target's pixels (row 0 at t = 0, as here) */
+struct srt {
+    struct stex t; /* first: sampled as a texture */
+    float *depth;
+};
+
+static void *rt_create(void)
+{
+    struct srt *r = calloc(1, sizeof *r);
+    r->t.w = GPU_W;
+    r->t.h = GPU_H;
+    r->t.px = calloc(GPU_W * GPU_H, 4);
+    r->depth = calloc(GPU_W * GPU_H, sizeof *r->depth);
+    return r;
+}
+
+static void rt_bind(void *p)
+{
+    struct srt *r = p;
+    color = r ? r->t.px : screen;
+    depth = r ? r->depth : screen_depth;
+}
+
+static void rt_coord(const void *p, float x, float y, float *s, float *t)
+{
+    (void)p;
+    *s = x / GPU_W;
+    *t = y / GPU_H;
+}
 
 static const struct gpu_backend backend = {tex_create, tex_strip, tex_done, tex_delete, get_vbo,
-                                           draw, frame_begin, frame_end, NULL, get_mesh_vbo, mesh_draw};
+                                           draw, frame_begin, frame_end, NULL, get_mesh_vbo, mesh_draw,
+                                           rt_create, rt_bind, rt_coord};
 
 const struct gpu_backend *gs_sim_backend(void) { return &backend; }
 const uint32_t *gs_sim_pixels(void) { return shown; }

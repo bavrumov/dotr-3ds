@@ -1165,6 +1165,33 @@ static void vertex_kick(int draw)
                (int)(v.u >> 4), (int)(v.v >> 4), (unsigned long long)cx->tex0,
                (unsigned long long)cx->frame, (unsigned long long)cx->alpha, (unsigned long long)cx->test,
                (unsigned long long)cx->zbuf, (unsigned)vq[0].z, (unsigned)v.z);
+    if (draw && gs_trace && prim == 6 && bits(attr, 4, 1) && bits(cx->tex0, 0, 14) == 8960 && getenv("DOTR_RT_DUMP")) {
+        /* debug: the off-screen buffer FBP 280 (CT16: RGB | alpha bit) and Z (ZBP 0x15e, Z24 high
+         * bits) as the game samples them */
+        static int n;
+        char path[512];
+        snprintf(path, sizeof path, "%s/rt_%d.ppm", getenv("DOTR_RT_DUMP"), n++);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", 640 * 3, 448);
+            for (uint32_t y = 0; y < 448; y++)
+                for (uint32_t x = 0; x < 640 * 3; x++) {
+                    uint8_t o[3];
+                    uint32_t px = read_px(8960, 10, PSMCT16, x % 640, y);
+                    if (x < 640) {
+                        o[0] = (uint8_t)((px & 31) << 3); o[1] = (uint8_t)(((px >> 5) & 31) << 3); o[2] = (uint8_t)(((px >> 10) & 31) << 3);
+                    } else if (x < 1280) {
+                        o[0] = o[1] = o[2] = px & 0x8000 ? 255 : 0;
+                    } else {
+                        uint32_t z = read_px(0x15e * 32, 10, PSMZ24, x % 640, y);
+                        o[0] = (uint8_t)(z >> 16); o[1] = (uint8_t)(z >> 8); o[2] = 0;
+                    }
+                    fwrite(o, 1, 3, f);
+                }
+            fclose(f);
+            printf("[rtdump] %s before sprite z %x rgba %08x\n", path, (unsigned)v.z, (unsigned)pack(v.rgba));
+        }
+    }
     switch (prim) {
     case 0:
         if (draw) { if (gs_hw_prim) gs_hw_prim(0, &v, NULL, NULL, cx, attr); else fragment(cx, attr, v.x >> 4, v.y >> 4, v.z, pack(v.rgba), v.fog); }

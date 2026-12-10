@@ -1,3 +1,5 @@
 # Decomp functions the platform layer (platform/wasm/overrides.c) implements instead of the decomp's
 # C. The upstream sources stay untouched; the port build just leaves these units out.
 # Each entry must be the only function in its source file (tools/decomp_sources.py checks).
+RhModel_Draw
+RhGeom_CreateCameraMatrix2

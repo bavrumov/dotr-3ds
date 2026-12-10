@@ -34,7 +34,7 @@ struct gpu_state {
     uint8_t comb, mag_linear, wrap_s, wrap_t; /* wrap: 0 clamp, 1 repeat */
     uint8_t blend, eq, src, dst;
     uint8_t const_alpha, afunc, aref, zfunc; /* afunc GPU_T_ALWAYS: no alpha test */
-    uint8_t zwrite, cwrite, pad[2];
+    uint8_t zwrite, cwrite, pad[2]; /* cwrite: colour channels written, 1 R 2 G 4 B 8 A (the PICA's mask) */
 };
 
 /* 3D meshes (VU1 batches decoded by vu1_hle.c): object-space vertices that the GPU's vertex
@@ -78,6 +78,13 @@ struct gpu_backend {
     /* 3D meshes: their own vertex buffer (per frame, like vbo) and draw */
     struct gpu_mesh_vertex *(*mesh_vbo)(int *cap);
     void (*mesh_draw)(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count);
+    /* Render-to-texture: an off-screen GPU_W x GPU_H target (NULL if there is none), drawn on like
+     * the screen once bound, and sampled as gpu_state.tex. Bound NULL is the screen; frame_begin
+     * binds the screen. rt_coord gives the s, t (as 2D vertices carry them) of the texel under
+     * screen pixel x, y. */
+    void *(*rt_create)(void);
+    void (*rt_bind)(void *rt);
+    void (*rt_coord)(const void *rt, float x, float y, float *s, float *t);
 };
 
 /* Route the GS's primitives to be (gs_hw_prim). */
@@ -87,6 +94,7 @@ void gs_hw_frame(void);
 
 struct gs_hw_stats {
     unsigned batches, verts, dropped, offscreen, fog, rtt_skipped;
+    unsigned rt_draws, rt_reads, rt_switches; /* draws into off-screen targets, draws sampling them, target changes */
     unsigned meshes, mesh_verts, mesh_other; /* 3D mesh draws, their vertices, meshes not drawn (kind) */
     unsigned mesh_bad; /* mesh triangles dropped for a non-finite position (they can wedge the PICA) */
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;

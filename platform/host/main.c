@@ -184,6 +184,16 @@ static u32 pad_from_3ds(u32 k)
 }
 #endif
 
+/* host_draw_wanted: the game may skip building 3D models' packets on frames that are not drawn.
+ * Kept whole when the VU1 interpreter or the check runs (they decode every frame) and with
+ * DOTR_NO_MODEL_SKIP. */
+static int model_skip = 1;
+u32 w2c_env_host_draw_wanted(struct w2c_env *env)
+{
+    (void)env;
+    return gs_draw || !model_skip || gs_vu1 || !gs_vu1_hle || gs_vu1_check;
+}
+
 u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
 {
     (void)env;
@@ -977,6 +987,8 @@ static int run(int argc, char **argv)
         gs_fast_uploads = 0;
     if (getenv("DOTR_VU1_CHECK")) /* compare the VU1 fast path's decoding with the interpreter */
         gs_vu1_check = 1;
+    if (getenv("DOTR_NO_MODEL_SKIP")) /* compare: build 3D models on frames that are not drawn too */
+        model_skip = 0;
     if (getenv("DOTR_NO_DEFER")) /* compare: write every upload at once */
         gs_upload_defer = 0;
     if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
