@@ -202,9 +202,12 @@ static void apply_state(const struct gpu_state *st)
 
 static void draw(const struct gpu_state *st, int first, int count)
 {
+    const char *was = wd_where;
+    WD("c3d draw");
     bind_program(0);
     apply_state(st);
     C3D_DrawArrays(GPU_TRIANGLES, first, count);
+    WD(was);
     if (first + count > vbo_hi)
         vbo_hi = first + count;
 }
@@ -226,6 +229,8 @@ static void unif(int loc, const float *v)
 
 static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count)
 {
+    const char *was = wd_where;
+    WD("c3d mesh");
     bind_program(1);
     apply_state(st);
     for (int i = 0; i < 4; i++)
@@ -242,6 +247,7 @@ static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u,
                    first, count);
     if (first + count > mvbo_hi)
         mvbo_hi = first + count;
+    WD(was);
 }
 
 static void sync(void) { barrier(); }
@@ -371,7 +377,7 @@ void gs_c3d_queue_dump(char *buf, unsigned size)
     for (unsigned i = 0; i < QUEUE->numEntries && used + 48 < size; i++) {
         const u32 *d = QUEUE->entries[i].data;
         switch (d[0] & 0xff) {
-        case 1: used += snprintf(buf + used, size - used, " %u:P3D %lu", i, (unsigned long)d[2] * 8); break;
+        case 1: used += snprintf(buf + used, size - used, " %u:P3D %lu", i, (unsigned long)d[2]); break;
         case 2: used += snprintf(buf + used, size - used, " %u:fill", i); break;
         case 3: used += snprintf(buf + used, size - used, " %u:display", i); break;
         case 4:

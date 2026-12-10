@@ -88,11 +88,13 @@ void gs_hw_frame(void);
 struct gs_hw_stats {
     unsigned batches, verts, dropped, offscreen, fog, rtt_skipped;
     unsigned meshes, mesh_verts, mesh_other; /* 3D mesh draws, their vertices, meshes not drawn (kind) */
+    unsigned mesh_bad; /* mesh triangles dropped for a non-finite position (they can wedge the PICA) */
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;
     unsigned tex_live, tex_bytes, frame_tex_max; /* bytes; most drawn with in one frame */
     unsigned syncs;
     uint64_t decode_us, hash_us;
 };
+extern unsigned gs_hw_mesh_clipped; /* mesh triangles cut at the near plane or w = 0 */
 extern struct gs_hw_stats gs_hw_stats;
 
 #ifdef __3DS__

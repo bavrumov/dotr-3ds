@@ -1,5 +1,6 @@
 /* Software GS: see gs.h. Register and field layouts are the GS's (GS User's Manual); memory
  * layouts are the GS local-memory swizzles (page / block / column tables below). */
+#include "watchdog.h"
 #include "gs.h"
 #include "gs_hw.h"
 #include "segmem.h"
@@ -429,7 +430,15 @@ static void trx_t4(const uint32_t *q, int words)
              dirty |= *d ^ nv; *d = nv;)
 }
 
+static void trx_write_(const uint32_t *q, int words);
 static void trx_write(const uint32_t *q, int words)
+{
+    const char *was = wd_where;
+    WD("upload write");
+    trx_write_(q, words);
+    WD(was);
+}
+static void trx_write_(const uint32_t *q, int words)
 {
     if (!trx.active)
         return;
@@ -496,6 +505,8 @@ static void trx_data(const uint32_t *q, int words)
         trx_write(q, words);
         return;
     }
+    const char *was = wd_where;
+    WD("upload hash");
     uint32_t h1 = 0x811c9dc5u, h2 = 0;
     for (uint32_t i = 0; i < trx_need; i++) {
         uint32_t w = q[i];
@@ -511,8 +522,10 @@ static void trx_data(const uint32_t *q, int words)
         trx.active = 0; /* VRAM already holds it */
         gs_upload_stats.skipped++;
         gs_upload_stats.skipped_words += trx_need;
+        WD(was);
         return;
     }
+    WD(was);
     trx_write(q, words);
     memcpy(upc[slot].key, trx_key, sizeof trx_key);
     upc[slot].h1 = h1;
@@ -1221,8 +1234,11 @@ static void gs_mesh(const struct vu1_mesh *m)
         vcount = 0;
     }
     uint64_t attr = prim_attr();
-    if (gs_draw && gs_hw_mesh)
+    if (gs_draw && gs_hw_mesh) {
+        WD("mesh build");
         gs_hw_mesh(m, &r.c[bits(attr, 9, 1)], attr);
+        WD("vu1 decode");
+    }
 }
 
 static void vif_mscal(int pc)
@@ -1234,10 +1250,12 @@ static void vif_mscal(int pc)
     gs_stats.mscal++;
     if (gs_vu1_check)
         vu1_hle_check_begin(pc);
+    WD("vu1 decode");
     if (gs_vu1)
         vu1_run(pc, xgkick);
-    else if (gs_vu1_hle)
+    else if (gs_vu1_hle && (gs_draw || gs_vu1_check)) /* a skipped frame draws nothing: no need to decode */
         vu1_hle_run(pc, gs_mesh);
+    WD("gs");
 }
 
 /* One element of an UNPACK input stream: element k of size bits (32, 16, 8). */
@@ -1326,7 +1344,9 @@ static void vif_finish(void)
 {
     uint32_t cmd = (vif.cmd >> 24) & 0x7f, imm = vif.cmd & 0xffff;
     if ((cmd & 0x60) == 0x60) {
+        WD("vif unpack");
         vif_unpack();
+        WD("gs");
     } else if (cmd == 0x4a) { /* MPG */
         uint32_t pairs = vif.got / 2;
         for (uint32_t p = 0; p < pairs; p++)
@@ -1442,6 +1462,7 @@ void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc)
     if (gs_trace)
         printf("[gst] dma chan %08x addr %08x qwc %u\n", (unsigned)chan, (unsigned)addr, (unsigned)qwc);
     if (qwc) {
+        WD("gs");
         send(vif1, qptr(addr, qwc), qwc);
         return;
     }

@@ -236,6 +236,7 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
     u64 t0 = host_us();
     gs_dma(chan, addr, qwc);
     gs_us_frame += (u32)(host_us() - t0);
+    WD("game");
 }
 
 static void gs_report(void)
@@ -281,9 +282,9 @@ static void gs_report(void)
                h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
                h->rtt_skipped, h->fog, h->syncs);
         printf("[gpu] meshes: %u draws, %u vertices (%.0f and %.0f a frame), %u not drawn; VU1 batches %u, "
-               "%u not decoded\n",
+               "%u not decoded; %u triangles non-finite, %u clipped\n",
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
-               vu1_hle_batches, vu1_hle_unknown);
+               vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
@@ -379,8 +380,10 @@ static int draw_next_frame(int fast)
     static int skipped;
     u64 t = host_us();
     clock += FRAME_BUDGET_US;
-    if (!clock || t > clock + 100000 || fast)
+    if (!clock || fast)
         clock = t;
+    else if (t > clock + 200000) /* a long stall (disc load, or a very slow frame): don't try to catch it up */
+        clock = t - 200000;
     int draw = fast ? skipped + 1 >= FAST_EVERY : t <= clock || skipped >= SKIP_MAX;
     skipped = draw ? 0 : skipped + 1;
     return draw;
@@ -388,6 +391,67 @@ static int draw_next_frame(int fast)
 #endif
 
 #ifdef __3DS__
+/* Sampling profiler: a thread above the main thread's priority, on the same core, wakes every
+ * millisecond and counts the progress mark (WD) the main thread last passed. Reported with the
+ * perf line as "[prof]": share of the samples per section (waits for the GPU or vsync show as
+ * the section that waits: barrier, C3D_FrameBegin, C3D_FrameEnd). */
+#define PROF_SLOTS 32
+static struct { const char *where; unsigned n; } prof[PROF_SLOTS];
+static volatile unsigned prof_total, prof_lost;
+static volatile int prof_quit;
+static Thread prof_thread;
+static void prof_main(void *arg)
+{
+    (void)arg;
+    while (!prof_quit) {
+        svcSleepThread(1000 * 1000LL);
+        const char *w = wd_where;
+        unsigned k = 0;
+        while (k < PROF_SLOTS && prof[k].where && prof[k].where != w)
+            k++;
+        if (k == PROF_SLOTS) {
+            prof_lost++;
+            continue;
+        }
+        prof[k].where = w;
+        prof[k].n++;
+        prof_total++;
+    }
+}
+static void prof_report(void)
+{
+    unsigned total = prof_total;
+    if (!total)
+        return;
+    char line[512];
+    int used = snprintf(line, sizeof line, "[prof] %u samples:", total);
+    unsigned done[PROF_SLOTS] = {0};
+    for (int r = 0; r < 12; r++) { /* the largest first */
+        int best = -1;
+        for (int k = 0; k < PROF_SLOTS && prof[k].where; k++)
+            if (!done[k] && prof[k].n && (best < 0 || prof[k].n > prof[best].n))
+                best = k;
+        if (best < 0 || used > (int)sizeof line - 48)
+            break;
+        done[best] = 1;
+        used += snprintf(line + used, sizeof line - (size_t)used, " %s %.1f%%", prof[best].where,
+                         100.0 * prof[best].n / total);
+    }
+    printf("%s\n", line);
+    for (int k = 0; k < PROF_SLOTS; k++)
+        prof[k].n = 0;
+    prof_total = 0;
+}
+static void prof_start(void) { prof_thread = threadCreate(prof_main, NULL, 8 * 1024, 0x18, -2, false); }
+static void prof_stop(void)
+{
+    prof_quit = 1;
+    if (prof_thread) {
+        threadJoin(prof_thread, U64_MAX);
+        threadFree(prof_thread);
+    }
+}
+
 /* A timing line every PERF_EVERY frames, so a crash or a hard power-off still leaves numbers:
  * mean and worst frame, and where the mean went (game logic, GS translation on the CPU, of it
  * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
@@ -415,6 +479,7 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
            (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.disc / 1e3 / n, perf.gpu / n);
     dec_before = dec;
     memset(&perf, 0, sizeof perf);
+    prof_report();
 }
 #endif
 
@@ -596,7 +661,9 @@ u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst,
 {
     (void)env;
     u64 t0 = host_us();
+    WD("disc");
     u32 n = (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
+    WD("game");
     io_us += (u32)(host_us() - t0);
     io_bytes += n;
     return n;
@@ -1104,6 +1171,7 @@ int main(int argc, char **argv)
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
     wd_start();
+    prof_start();
     dotr_mc_dir = DOTR_SD_DIR "/mc0"; /* memory card port 0 */
     /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
     hidScanInput();
@@ -1131,6 +1199,7 @@ int main(int argc, char **argv)
     printf("[host] %s\n", duel_test ? "L held: AI-vs-AI test duel"
                                      : "booting the game; A = cross, B = circle; L+R+START quits");
     int result = duel_test ? run(argc, argv) : run(4, boot_argv);
+    prof_stop();
     wd_stop();
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {

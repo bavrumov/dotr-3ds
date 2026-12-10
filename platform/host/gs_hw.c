@@ -14,6 +14,7 @@
 #include "gs_gpu.h"
 #include "gs_hw.h"
 #include "vu1_hle.h"
+#include "watchdog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -264,6 +265,8 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
     if (dbg == 1 || (dbg > 1 && frame_no == (unsigned)dbg))
         printf("[gpu] frame %u decode tex0 %016llx window %u,%u %ux%u\n", frame_no, (unsigned long long)tex0, wn->x, wn->y,
                wn->w, wn->h);
+    const char *was = wd_where;
+    WD("tex decode");
     uint64_t t0 = now_us();
     for (int y0 = 0; y0 < h; y0 += 8) {
         for (int y = 0; y < 8; y++) {
@@ -280,6 +283,7 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
     be->tex_done(hw);
     gs_hw_stats.decode_us += now_us() - t0;
     gs_hw_stats.texels += (unsigned)(w * h);
+    WD(was);
 }
 
 static void *tex_lookup(uint64_t tex0, const struct win *wn)
@@ -661,6 +665,9 @@ unsigned gs_hw_mesh_clipped; /* triangles cut at the near plane (Z = the buffer'
 
 static float dot4(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
 
+/* All four coordinates finite (NaN and infinity fail x - x == 0). */
+static int finite4(const float *p) { return p[0] - p[0] == 0 && p[1] - p[1] == 0 && p[2] - p[2] == 0 && p[3] - p[3] == 0; }
+
 static void mesh_lerp(const struct gpu_mesh_vertex *a, const struct gpu_mesh_vertex *b, float f,
                       struct gpu_mesh_vertex *o)
 {
@@ -672,31 +679,58 @@ static void mesh_lerp(const struct gpu_mesh_vertex *a, const struct gpu_mesh_ver
         o->st[k] = a->st[k] + (b->st[k] - a->st[k]) * f;
 }
 
-/* Clip each triangle, in object space (the planes are linear in it), against the game's near
- * plane (program 0x1a4's clipper, when near is given) and w > 0, into a triangle list at o. The
- * GPU's own clipping would cut at w = 0 too, but there the log depth (mesh.v.pica) is undefined.
- * (Z beyond the buffer's maximum is not cut: the GS clamps it, and so does the shader.) Returns
- * the vertices written. */
-static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, const struct gpu_mesh_unif *u,
-                     const float *near, struct gpu_mesh_vertex *o, int room)
+/* Clipping planes of a mesh, as rows dotted with an object-space position (inside: >= 0): w > 0
+ * (the log depth in mesh.v.pica is undefined at w = 0), a guard band GUARD times the screen in x
+ * and y (a vertex just in front of the camera lands millions of pixels away, and the PICA's
+ * rasterizer can grind on such a triangle for seconds), and the game's near plane (program
+ * 0x1a4's clipper) when given. */
+#define GUARD 2.0f
+#define MESH_PLANES 6
+static int mesh_planes(const struct gpu_mesh_unif *u, const float *near, float pl[MESH_PLANES][4])
+{
+    int n = 0;
+    for (int c = 0; c < 4; c++) {
+        pl[0][c] = u->pos[3][c];
+        pl[1][c] = GUARD * u->pos[3][c] - u->pos[0][c];
+        pl[2][c] = GUARD * u->pos[3][c] + u->pos[0][c];
+        pl[3][c] = GUARD * u->pos[3][c] - u->pos[1][c];
+        pl[4][c] = GUARD * u->pos[3][c] + u->pos[1][c];
+    }
+    pl[0][3] -= 1e-6f; /* w > 1e-6 */
+    n = 5;
+    if (near) {
+        memcpy(pl[5], near, sizeof pl[5]);
+        n = 6;
+    }
+    return n;
+}
+
+/* Clip each triangle, in object space (the planes are linear in it), against the planes, into a
+ * triangle list at o. (Z beyond the buffer's maximum is not cut: the GS clamps it, and so does
+ * the shader.) Returns the vertices written. */
+static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, float pl[][4], int npl,
+                     struct gpu_mesh_vertex *o, int room)
 {
     int out = 0;
     for (int i = 0; i + 2 < n; i += kind == 3 ? 3 : 1) {
         const struct gpu_mesh_vertex *t[3] = {kind == 5 ? &v[0] : &v[i], &v[i + 1], &v[i + 2]};
         struct gpu_mesh_vertex pa[12], pb[12], *src = pa, *dst = pb;
         int np = 3;
+        if (!finite4(t[0]->p) || !finite4(t[1]->p) || !finite4(t[2]->p)) {
+            gs_hw_stats.mesh_bad++;
+            continue;
+        }
         for (int k = 0; k < 3; k++)
             pa[k] = *t[k];
-        for (int plane = near ? 0 : 1; plane < 2 && np; plane++) {
-            const float *row = plane == 0 ? near : u->pos[3];
-            const float bias = plane == 1 ? 1e-6f : 0.0f;
+        for (int plane = 0; plane < npl && np; plane++) {
+            const float *row = pl[plane];
             int nd = 0;
             for (int k = 0; k < np; k++) {
                 const struct gpu_mesh_vertex *p = &src[k], *q = &src[(k + 1) % np];
-                float dp = dot4(row, p->p) - bias, dq = dot4(row, q->p) - bias;
+                float dp = dot4(row, p->p), dq = dot4(row, q->p);
                 if (dp >= 0)
                     dst[nd++] = *p;
-                if ((dp >= 0) != (dq >= 0))
+                if ((dp >= 0) != (dq >= 0) && dp - dq != 0)
                     mesh_lerp(p, q, dp / (dp - dq), &dst[nd++]);
             }
             np = nd;
@@ -766,7 +800,9 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
             fit(ulo, uhi, tw, st.wrap_s, &wn.x, &wn.w);
             fit(vlo, vhi, th, st.wrap_t, &wn.y, &wn.h);
         }
+        WD("tex lookup");
         st.tex = tex_lookup(cx->tex0, &wn);
+        WD("mesh build");
         if (!st.tex)
             return;
         if (wn.w != tw)
@@ -816,17 +852,23 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     }
     struct gpu_mesh_vertex *o = &mvb[mvn + 2]; /* room for the joining vertices */
     int inside = 1, count = m->n, prim = kind == 3 ? GPU_PRIM_TRIANGLES : kind == 4 ? GPU_PRIM_STRIP : GPU_PRIM_FAN;
+    float pl[MESH_PLANES][4];
+    int npl = mesh_planes(&u, m->has_near ? m->near : NULL, pl);
     for (int i = 0; i < m->n; i++) {
         memcpy(o[i].p, m->p[i], sizeof o[i].p);
         memcpy(o[i].n, m->nrm[i], sizeof o[i].n);
         o[i].st[0] = m->st[i][0];
         o[i].st[1] = m->st[i][1];
-        if (dot4(u.pos[3], o[i].p) <= 1e-6f || (m->has_near && dot4(m->near, o[i].p) < 0))
+        /* written so that NaN fails: a non-finite vertex takes the clipping path, which drops it */
+        for (int k = 0; k < npl && inside; k++)
+            if (!(dot4(pl[k], o[i].p) >= 0))
+                inside = 0;
+        if (!finite4(o[i].p))
             inside = 0;
     }
-    if (!inside) { /* rare: cut at the near plane, behind the batch's own vertices */
+    if (!inside) { /* cut at the planes, behind the batch's own vertices */
         int room = mcap - mvn - 2 - m->n;
-        count = mesh_clip(o, m->n, kind, &u, m->has_near ? m->near : NULL, o + m->n, room);
+        count = mesh_clip(o, m->n, kind, pl, npl, o + m->n, room);
         memmove(o, o + m->n, (size_t)count * sizeof *o);
         prim = GPU_PRIM_TRIANGLES;
         if (!count)
