@@ -503,8 +503,10 @@ static void prof_stop(void)
  * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
 #define PERF_EVERY 600
 static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n, drawn; } perf;
+static void hud_frame(u32 total_us, int drawn);
 static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int drawn)
 {
+    hud_frame(total_us, drawn);
     perf.drawn += drawn;
     static u32 dec_before;
     perf.total += total_us;
@@ -1251,6 +1253,30 @@ static FILE *log_file;
 static devoptab_t tee_out, tee_err;
 static const devoptab_t *console_out, *console_err;
 
+/* The bottom screen's pinned header (row 0: live speed, rows 1-4: controls) and the scrolling log. */
+static PrintConsole con_header, con_bottom;
+static int hud_ready;
+/* Row 0, once a second: frames shown per second, mean ms per frame, game frames per second. Written
+ * straight to the console (not the log, no scrolling): well under 0.1 ms a frame. */
+static void hud_frame(u32 total_us, int drawn)
+{
+    static u64 us;
+    static int frames, shown;
+    us += total_us;
+    frames++;
+    shown += drawn;
+    if (us < 1000000 || !hud_ready)
+        return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "\x1b[1;1H\x1b[32m%4.1f fps shown %4.0f ms %4.1f game fps\x1b[0m",
+                     shown * 1e6 / (double)us, us / 1e3 / frames, frames * 1e6 / (double)us);
+    consoleSelect(&con_header);
+    console_out->write_r(_REENT, NULL, line, (size_t)n);
+    consoleSelect(&con_bottom);
+    us = 0;
+    frames = shown = 0;
+}
+
 static ssize_t tee_write(const devoptab_t *console, struct _reent *r, void *fd, const char *ptr, size_t len)
 {
     const char *was = wd_where;
@@ -1384,10 +1410,11 @@ int main(int argc, char **argv)
     /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
      * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
      * step with docs/controls.md and pad_from_3ds. */
-    static PrintConsole header, bottom;
-    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: the controls, pinned; the log scrolls below */
+    PrintConsole header, bottom;
+    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: speed and the controls, pinned; the log scrolls below */
     consoleSetWindow(&header, 0, 0, 40, 6);
-    printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
+    printf("\x1b[32mspeed: measuring...\x1b[0m\n"
+           "\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
            "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
            "hold at launch: L duel R bench Y 2-core\n"
@@ -1395,6 +1422,9 @@ int main(int argc, char **argv)
     bottom = header;
     consoleSetWindow(&bottom, 0, 6, 40, 24);
     consoleSelect(&bottom);
+    con_header = header;
+    con_bottom = bottom;
+    consoleSelect(&con_bottom);
     remove(DOTR_LOG_PREV); /* keep the previous run's log: a hang needs a relaunch to read it */
     rename(DOTR_LOG, DOTR_LOG_PREV);
     log_file = fopen(DOTR_LOG, "w");
@@ -1406,6 +1436,7 @@ int main(int argc, char **argv)
     tee_err.write_r = tee_err_write;
     devoptab_list[STD_OUT] = &tee_out;
     devoptab_list[STD_ERR] = &tee_err;
+    hud_ready = 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[host] log: %s\n", log_file ? DOTR_LOG : "(could not open the log file)");
     bool new3ds = false;

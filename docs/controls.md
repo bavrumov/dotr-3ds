@@ -17,6 +17,8 @@ Also shown on the 3DS bottom screen. The mapping lives in `pad_from_3ds` in `pla
 | Hold L at launch | — | Run the AI-vs-AI test duel instead of the game |
 | Hold Y at launch | — | Graphics on the second core (render queue, one frame of added latency); slower on the O3DS for now, kept for comparison |
 
+The bottom screen's top row shows the speed, updated once a second: frames shown per second, mean ms per frame, and game frames per second.
+
 On macOS, `dotr-headless --boot --input "F:MASK[/HOLD],..."` scripts pad 0. MASK is hex, active
 high: 0x0800 START, 0x0100 SELECT, 0x1000 up, 0x2000 right, 0x4000 down, 0x8000 left, 0x0040 cross,
 0x0020 circle, 0x0010 triangle, 0x0080 square, 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2.
