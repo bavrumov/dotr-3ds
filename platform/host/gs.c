@@ -265,7 +265,49 @@ static uint32_t clut32[256];
 static uint16_t clut16[512];
 static uint32_t cbp0, cbp1;
 
+/* On a skipped frame (nothing drawn) a CLUT load only matters for what the buffer holds when drawing
+ * resumes: the loads are noted (the latest of each kind, in order) and replayed when a drawn frame
+ * begins (gs_frame_draw). Reading them on every skipped frame cost a few % and forced deferred
+ * uploads out to VRAM. */
+int gs_skip_work = 1; /* DOTR_SKIP_WORK=0: do skipped frames' vertex and CLUT work anyway */
+#define CLUT_PEND 16
+static struct { uint64_t tex0, texclut; } clut_pend[CLUT_PEND];
+static int clut_npend;
+static void load_clut_now(uint64_t tex0);
+static int skipping(void) { return gs_skip_work && !gs_draw && gs_hw_prim && !gs_vu1_check; }
 static void load_clut(uint64_t tex0)
+{
+    if (!bits(tex0, 61, 3))
+        return;
+    if (skipping()) {
+        uint64_t key_mask = 0x3fffull << 37 | 0xfull << 51 | 1ull << 55 | 0x1full << 56 | 0x3full << 20 | 7ull << 61;
+        int k = 0;
+        while (k < clut_npend && (clut_pend[k].tex0 & key_mask) != (tex0 & key_mask))
+            k++;
+        if (k == clut_npend && clut_npend == CLUT_PEND)
+            k = 0; /* full: the oldest goes */
+        if (k < clut_npend) {
+            memmove(&clut_pend[k], &clut_pend[k + 1], (size_t)(clut_npend - k - 1) * sizeof clut_pend[0]);
+            clut_npend--;
+        }
+        clut_pend[clut_npend].tex0 = tex0;
+        clut_pend[clut_npend].texclut = r.texclut;
+        clut_npend++;
+        return;
+    }
+    load_clut_now(tex0);
+}
+void gs_frame_draw(void)
+{
+    uint64_t texclut = r.texclut;
+    for (int k = 0; k < clut_npend; k++) {
+        r.texclut = clut_pend[k].texclut;
+        load_clut_now(clut_pend[k].tex0);
+    }
+    r.texclut = texclut;
+    clut_npend = 0;
+}
+static void load_clut_now(uint64_t tex0)
 {
     uint32_t cld = bits(tex0, 61, 3), cbp = bits(tex0, 37, 14);
     switch (cld) {
@@ -620,6 +662,7 @@ int gs_upload_defer = 1;
 static struct prec {
     uint32_t bp, bw, psm, x0, y0, w, h, pw, ph, words, h1, h2, refs;
     const uint32_t *src;
+    uint32_t epoch; /* dirty_epoch when deferred: source pages unwritten since mean it is unchanged */
 } prec[PREC];
 
 static int psm_page(uint32_t psm, uint32_t *pw, uint32_t *ph)
@@ -665,9 +708,15 @@ static void pend_need(unsigned p)
 {
     unsigned ri = pend[p] - 1u;
     struct prec *r = &prec[ri];
-    uint32_t h1, h2;
-    upload_hash(r->src, r->words, &h1, &h2);
-    int ok = h1 == r->h1 && h2 == r->h2;
+    int ok;
+    if (gs_upload_unread_ok && src_clean(r->src, r->words, r->epoch)) {
+        ok = 1; /* unwritten since it was deferred: no need to read it to know */
+        gs_upload_unread++;
+    } else {
+        uint32_t h1, h2;
+        upload_hash(r->src, r->words, &h1, &h2);
+        ok = h1 == r->h1 && h2 == r->h2;
+    }
     int bpp = psm_bits(r->psm);
     typeof(trx) saved = trx;
     uint32_t k = 0;
@@ -745,6 +794,7 @@ static int trx_defer(const uint32_t *q, uint32_t h1, uint32_t h2)
     struct prec *r = &prec[ri];
     r->bp = trx.bp, r->bw = trx.bw, r->psm = trx.psm, r->x0 = trx.x0, r->y0 = trx.y0, r->w = trx.w, r->h = trx.h;
     r->pw = pw, r->ph = ph, r->words = trx_need, r->h1 = h1, r->h2 = h2, r->src = q, r->refs = 0;
+    r->epoch = dirty_epoch;
     uint32_t k = 0;
     for (uint32_t py = r->y0 / ph; py < (r->y0 + r->h) / ph; py++)
         for (uint32_t px = r->x0 / pw; px < (r->x0 + r->w) / pw; px++, k++) {
@@ -796,7 +846,7 @@ static void trx_data(const uint32_t *q, int words)
         WD(was);
         return;
     }
-    WD(was);
+    WD("upload defer");
     if (trx_defer(q, h1, h2)) {
         trx.active = 0;
         gs_upload_stats.deferred++;
@@ -804,6 +854,7 @@ static void trx_data(const uint32_t *q, int words)
     } else {
         trx_write(q, words);
     }
+    WD(was);
     memcpy(upc[slot].key, trx_key, sizeof trx_key);
     upc[slot].h1 = h1;
     upc[slot].h2 = h2;
@@ -1294,6 +1345,10 @@ static void draw_line(const struct vtx *a, const struct vtx *b)
 
 static void vertex_kick(int draw)
 {
+    if (skipping()) { /* nothing is drawn: no vertex to build */
+        vcount = 0;
+        return;
+    }
     uint64_t attr = prim_attr();
     const struct ctx *cx = &r.c[bits(attr, 9, 1)];
     struct vtx v;
@@ -1500,7 +1555,9 @@ static void gif_packed(const uint32_t *q, uint32_t desc)
         gs_write(desc == 0xc ? 0x0c : 0x0d, v);
         break;
     }
-    case 0xe: gs_write((uint32_t)(hi & 0xff), lo); break;
+    case 0xe:
+        gs_write((uint32_t)(hi & 0xff), lo);
+        break;
     case 0xf: break;
     default: gs_write(desc, lo); break; /* TEX0/CLAMP 1/2: 6-9 */
     }
@@ -1544,6 +1601,26 @@ static void gif_feed(struct gif *g, const uint32_t *q, uint32_t n)
             q += 4;
             n--;
             continue;
+        }
+        if (g->flg == 0 && g->reg == 0 && g->nloop - g->loops > 1 && skipping()) {
+            /* a skipped frame: loops of vertex data (no TEX0, A+D) draw nothing; keep the last loop,
+             * which leaves the registers as they would be */
+            int plain = 1;
+            for (uint32_t k = 0; k < g->nreg; k++) {
+                uint32_t d = (uint32_t)(g->regs >> (k * 4)) & 15;
+                if (d == 6 || d == 7 || d == 0xe)
+                    plain = 0;
+            }
+            uint32_t loops = n / g->nreg, left = g->nloop - g->loops - 1;
+            if (plain && loops) {
+                if (loops > left)
+                    loops = left;
+                q += loops * g->nreg * 4;
+                n -= loops * g->nreg;
+                g->loops += loops;
+                if (!n)
+                    break;
+            }
         }
         if (g->flg == 0) { /* PACKED: one quadword per register */
             gif_packed(q, (uint32_t)(g->regs >> (g->reg * 4)) & 15);

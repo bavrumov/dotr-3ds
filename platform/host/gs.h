@@ -52,6 +52,10 @@ extern int gs_vu1;
 extern int gs_vu1_hle;
 /* 1: compare the fast path's decoding (vu1_hle.c) with what the interpreter kicks (DOTR_VU1_CHECK). */
 extern int gs_vu1_check;
+/* 1: skipped frames build no vertices and defer CLUT loads; gs_frame_draw replays them when a drawn
+ * frame begins (call it after setting gs_draw = 1) */
+extern int gs_skip_work;
+void gs_frame_draw(void);
 
 /* 1: CT32 uploads take the fast path (the generic one stays for checking). */
 extern int gs_fast_uploads;

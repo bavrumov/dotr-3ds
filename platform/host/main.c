@@ -546,6 +546,71 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
 }
 #endif
 
+#ifndef __3DS__
+/* DOTR_PROF=1 (Mac): the 3DS's sampling profiler, every 100 us, kept apart for drawn and skipped
+ * frames (the 3DS draws one frame in seven). Shares are of all samples, so drawn + skipped = 100%;
+ * the Mac is ~270x faster, but where the time goes is close to the 3DS's. */
+#include <pthread.h>
+#define MPROF_SLOTS 64
+static struct { const char *where; unsigned long long n; } mprof[2][MPROF_SLOTS];
+static unsigned long long mprof_total;
+static volatile int mprof_quit;
+static pthread_t mprof_thread;
+static int mprof_on;
+static void *mprof_main(void *arg)
+{
+    (void)arg;
+    while (!mprof_quit) {
+        usleep(100);
+        const char *w = wd_where;
+        if (w == wd_graphics)
+            w = wd_where_r;
+        if (!w)
+            continue;
+        int d = main_draw ? 1 : 0, k = 0;
+        while (k < MPROF_SLOTS && mprof[d][k].where && mprof[d][k].where != w)
+            k++;
+        if (k == MPROF_SLOTS)
+            continue;
+        mprof[d][k].where = w;
+        mprof[d][k].n++;
+        mprof_total++;
+    }
+    return NULL;
+}
+static void mac_prof_start(void)
+{
+    mprof_on = getenv("DOTR_PROF") != NULL;
+    if (mprof_on)
+        pthread_create(&mprof_thread, NULL, mprof_main, NULL);
+}
+static void mac_prof_stop(void)
+{
+    if (!mprof_on)
+        return;
+    mprof_quit = 1;
+    pthread_join(mprof_thread, NULL);
+    for (int d = 1; d >= 0; d--) {
+        unsigned long long sum = 0;
+        for (int k = 0; k < MPROF_SLOTS && mprof[d][k].where; k++)
+            sum += mprof[d][k].n;
+        printf("[prof] %s frames: %.1f%% of samples:", d ? "drawn" : "skipped", 100.0 * sum / (mprof_total ? mprof_total : 1));
+        int done[MPROF_SLOTS] = {0};
+        for (int r = 0; r < 24; r++) {
+            int best = -1;
+            for (int k = 0; k < MPROF_SLOTS && mprof[d][k].where; k++)
+                if (!done[k] && (best < 0 || mprof[d][k].n > mprof[d][best].n))
+                    best = k;
+            if (best < 0)
+                break;
+            done[best] = 1;
+            printf(" %s %.1f%%", mprof[d][best].where, 100.0 * mprof[d][best].n / mprof_total);
+        }
+        printf("\n");
+    }
+}
+#endif
+
 /* ---- imports: env ---- */
 /* The render queue's callbacks (gs_thread.c), on the render thread. */
 static volatile float render_gpu_ms; /* the GPU time of the frame it last finished */
@@ -567,6 +632,8 @@ static void render_frame_end(void)
 static void render_set_draw(int draw, int trace)
 {
     gs_draw = draw;
+    if (draw)
+        gs_frame_draw();
     gs_trace = trace;
 }
 
@@ -678,8 +745,12 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     }
     io_us = io_bytes = 0;
     cur_frame = f + 1;
-    if (no_draw)
-        main_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
+    if (no_draw) {
+        static int every = -1; /* DOTR_DRAW_EVERY=7: also draw every 7th frame, as the 3DS's frame skip does */
+        if (every < 0)
+            every = getenv("DOTR_DRAW_EVERY") ? atoi(getenv("DOTR_DRAW_EVERY")) : 0;
+        main_draw = dump_wanted(f + 1) || dump_wanted(f + 2) || (every > 0 && (f + 1) % every == 0);
+    }
     if (peek_addr && f % 1000 == 0)
         printf("[peek] frame %d: 0x%08x = 0x%02x\n", f, (unsigned)peek_addr, *(uint8_t *)dotr_ptr(peek_addr, 1));
 #ifdef __3DS__
@@ -715,8 +786,11 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 #endif
     if (gs_thread_mode)
         gs_thread_set_draw(main_draw, next_trace);
-    else
+    else {
         gs_draw = main_draw;
+        if (gs_draw)
+            gs_frame_draw();
+    }
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
     WD("game");
     return (u32)stop;
@@ -1083,6 +1157,8 @@ static int run(int argc, char **argv)
         gs_upload_defer = 0;
     if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
         gs_upload_unread_ok = 0;
+    if (getenv("DOTR_SKIP_WORK")) /* 0: skipped frames do the vertex and CLUT work too */
+        gs_skip_work = atoi(getenv("DOTR_SKIP_WORK"));
     if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
         gs_vu1 = 0;
         gs_vu1_hle = 1;
@@ -1127,11 +1203,17 @@ static int run(int argc, char **argv)
     build_call_table();
 
     w2c_game_dotr_srand(&game, seed);
+#ifndef __3DS__
+    mac_prof_start();
+#endif
     u64 start = host_ms();
     int result = boot ? run_boot((u32)frames, (u32)verbose)
                       : run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
                                  (u32)verbose);
     gs_thread_stop();
+#ifndef __3DS__
+    mac_prof_stop();
+#endif
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
     gs_report();
