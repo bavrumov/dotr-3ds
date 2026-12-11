@@ -311,6 +311,8 @@ static void gs_report(void)
                h->tile_us / 1000.0, h->flush_us / 1000.0);
 #ifdef __3DS__
         printf("[gpu] GPU drawing time: mean %.2f ms, max %.2f ms\n", gpu_ms_sum / n, gpu_ms_max);
+        extern unsigned gs_c3d_cmd_splits(void);
+        printf("[gpu] command buffer near full: %u splits\n", gs_c3d_cmd_splits());
 #endif
     }
 }

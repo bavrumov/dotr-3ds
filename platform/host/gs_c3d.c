@@ -203,8 +203,25 @@ static void apply_state(const struct gpu_state *st)
                   (GPU_WRITEMASK)((st->cwrite & GPU_WRITE_COLOR) | (st->zwrite ? GPU_WRITE_DEPTH : 0)));
 }
 
+/* citro3D's command buffer (C3D_DEFAULT_CMDBUF_SIZE) is emptied only at a frame end or a split;
+ * a frame with very many draws (a third monster summoned) filled it, and GPUCMD_AddInternal
+ * stops the program (svcBreak) when full. Near full: submit what is queued and wait (barrier
+ * splits the list, which starts it over). */
+static unsigned cmd_splits;
+static void cmd_room(void)
+{
+    u32 *addr, size, offset;
+    GPUCMD_GetBuffer(&addr, &size, &offset);
+    if (size - offset < 4096) { /* words: well past one draw's state, uniforms and draw call */
+        barrier();
+        cmd_splits++;
+    }
+}
+unsigned gs_c3d_cmd_splits(void) { return cmd_splits; }
+
 static void draw(const struct gpu_state *st, int first, int count)
 {
+    cmd_room();
     const char *was = wd_where;
     WD("c3d draw");
     bind_program(0);
@@ -232,6 +249,7 @@ static void unif(int loc, const float *v)
 
 static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count)
 {
+    cmd_room();
     const char *was = wd_where;
     WD("c3d mesh");
     bind_program(1);
