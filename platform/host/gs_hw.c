@@ -244,6 +244,19 @@ static unsigned tex_budget = 5u << 20;
 void gs_hw_set_tex_budget(unsigned bytes) { tex_budget = bytes; }
 
 static uint32_t strip[1024 * 8];
+static uint32_t strip2[1024 * 16]; /* two full-size strips, for a half-size texture */
+
+/* rgba: 2w x 2 rows of doubled-alpha colours -> one row of w, each the mean of a 2 x 2 block */
+static inline void box_row(const uint32_t *a, const uint32_t *b, uint32_t *o, int w)
+{
+    for (int x = 0; x < w; x++) {
+        uint32_t p0 = a[2 * x], p1 = a[2 * x + 1], p2 = b[2 * x], p3 = b[2 * x + 1];
+        uint32_t lo = (p0 & 0x00ff00ffu) + (p1 & 0x00ff00ffu) + (p2 & 0x00ff00ffu) + (p3 & 0x00ff00ffu);
+        uint32_t hi = (p0 >> 8 & 0x00ff00ffu) + (p1 >> 8 & 0x00ff00ffu) + (p2 >> 8 & 0x00ff00ffu) +
+                      (p3 >> 8 & 0x00ff00ffu);
+        o[x] = (lo >> 2 & 0x00ff00ffu) | (hi >> 2 & 0x00ff00ffu) << 8;
+    }
+}
 static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, int h);
 static void sync_gpu(void);
 
@@ -263,9 +276,21 @@ static void *tex_decode(uint64_t tex0, const struct win *wn, unsigned *bytes)
     return tex_decode_fmt(tex0, wn, bytes, fmt);
 }
 
+/* Large textures are kept at half size in each direction: the 3DS screen shows the PS2's 640 x 448
+ * at 400 x 240 (about 0.6), so a texel row and column in two are barely visible, and a quarter of
+ * the bytes lets the cache hold a full board's cards (it thrashed: texture decode reached 44% of
+ * the time). GS_HW_HALF=0: full size. */
+static int half_min = -1;
+void gs_hw_set_half(int min_side) { half_min = min_side; }
 static void *tex_decode_fmt(uint64_t tex0, const struct win *wn, unsigned *bytes, int fmt)
 {
     int w = (int)(wn->w < 8 ? 8 : wn->w), h = (int)(wn->h < 8 ? 8 : wn->h);
+    if (half_min < 0)
+        half_min = getenv("GS_HW_HALF") ? atoi(getenv("GS_HW_HALF")) : 64;
+    if (half_min > 0 && w >= half_min && h >= half_min && (int)wn->w == w && (int)wn->h == h) {
+        w /= 2;
+        h /= 2;
+    }
     *bytes = (unsigned)(w * h * (fmt == GPU_FMT_RGBA8 ? 4 : 2));
     int synced = 0;
     for (;;) {
@@ -307,7 +332,16 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
     WD("tex decode");
     uint64_t t0 = now_us();
     int fast = (int)wn->w == w && (int)wn->h == h && !getenv_slow();
+    int half = (int)wn->w == 2 * w && (int)wn->h == 2 * h && !getenv_slow();
     for (int y0 = 0; y0 < h; y0 += 8) {
+        if (half && gs_texels(tex0, wn->x, wn->y + 2u * (uint32_t)y0, 2 * w, 16, strip2)) {
+            for (int y = 0; y < 8; y++)
+                box_row(&strip2[(2 * y) * 2 * w], &strip2[(2 * y + 1) * 2 * w], &strip[y * w], w);
+            uint64_t t1 = now_us();
+            be->tex_strip(hw, y0, strip);
+            gs_hw_stats.tile_us += now_us() - t1;
+            continue;
+        }
         if (fast && gs_texels(tex0, wn->x, wn->y + (uint32_t)y0, w, 8, strip)) {
             uint64_t t1 = now_us();
             be->tex_strip(hw, y0, strip);

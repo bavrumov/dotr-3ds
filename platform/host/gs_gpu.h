@@ -108,6 +108,7 @@ struct gs_hw_stats {
 extern unsigned gs_hw_mesh_clipped; /* mesh triangles cut at the near plane or w = 0 */
 extern struct gs_hw_stats gs_hw_stats;
 void gs_hw_set_tex_budget(unsigned bytes); /* texture cache size (default 5 MB) */
+void gs_hw_set_half(int min_side); /* textures this size or larger kept at half size (0: never) */
 
 #ifdef __3DS__
 const struct gpu_backend *gs_c3d_backend(void);

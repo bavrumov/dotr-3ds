@@ -88,6 +88,12 @@ static void *tex_create(int w, int h, int fmt)
 /* Submit the draws recorded so far, wait until the GPU has run everything queued, and empty the
  * queue (before a texture still in use this frame is freed). Inside a frame the queue is stopped (C3D_FrameBegin stops it,
  * C3D_FrameEnd starts it), so start it first: waiting on a stopped queue returns at once. */
+/* The frame's command buffer as C3D_FrameBegin set it up. GPUCMD_Split does not start the buffer
+ * over: it moves its start past the part just submitted, so every mid-frame split leaves less room,
+ * and a frame with enough splits (a full board: three monsters and both sides' cards) ran out and
+ * stopped in GPUCMD_AddInternal (svcBreak). Once barrier() has waited for the GPU to finish the
+ * submitted part, the whole buffer is free again. */
+static u32 *cmd_base, cmd_size;
 static void barrier(void)
 {
     WD("barrier");
@@ -101,6 +107,10 @@ static void barrier(void)
     wait_ticks += svcGetSystemTick() - t0;
     gxCmdQueueStop(QUEUE);
     gxCmdQueueClear(QUEUE); /* stays stopped, as citro3D expects inside a frame */
+    u32 *a, size, offset;
+    GPUCMD_GetBuffer(&a, &size, &offset);
+    if (cmd_base && !offset && a != cmd_base) /* all submitted and finished: start over */
+        GPUCMD_SetBuffer(cmd_base, cmd_size, 0);
 }
 
 static inline u32 morton(u32 x, u32 y)
@@ -476,6 +486,7 @@ static void frame_begin(void)
     u64 t0 = svcGetSystemTick();
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     wait_ticks += svcGetSystemTick() - t0;
+    GPUCMD_GetBuffer(&cmd_base, &cmd_size, NULL);
     WD("frame_begin done");
     if (shot_buf)
         write_shot();
