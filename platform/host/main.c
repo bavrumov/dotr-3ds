@@ -1003,7 +1003,7 @@ static int run(int argc, char **argv)
     gs_hw_init(gs_c3d_backend());
     { /* the texture cache: what the linear heap has left, less room for the screenshot buffer,
        * citro3D's command buffers and allocator slack */
-        u32 lin = linearSpaceFree(), budget = lin > (3u << 20) + (1u << 20) ? lin - (1u << 20) : 3u << 20;
+        u32 lin = linearSpaceFree(), budget = lin > (3u << 20) + (640u << 10) ? lin - (640u << 10) : 3u << 20;
         if (budget > (6u << 20))
             budget = 6u << 20;
         if (!getenv("GS_HW_BUDGET_KB"))
@@ -1191,8 +1191,9 @@ static void wd_stop(void)
 
 int main(int argc, char **argv)
 {
-    /* screen framebuffers in VRAM: the linear heap (8 MB) is the texture cache's (see gs_hw) */
-    gfxInit(GSP_BGR8_OES, GSP_BGR8_OES, true);
+    /* (framebuffers stay in linear memory: an app may not write VRAM, and the bottom screen's
+     * console draws into its framebuffer with the CPU) */
+    gfxInitDefault();
     /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
      * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
      * step with docs/controls.md and pad_from_3ds. */
