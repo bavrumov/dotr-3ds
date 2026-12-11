@@ -27,6 +27,7 @@ extern const uint32_t *gs_vram_words; /* 1 M words */
 
 /* Texel (x, y) of the texture tex0 with the current CLUT and TEXA, as 0xAABBGGRR. */
 uint32_t gs_texel(uint64_t tex0, uint32_t x, uint32_t y);
+int gs_clut_alpha1(uint64_t tex0);
 int gs_texels(uint64_t tex0, uint32_t x0, uint32_t y0, int w, int h, uint32_t *out);
 /* Hash of the CLUT entries tex0 uses (0 for a non-paletted format). */
 uint64_t gs_clut_hash(uint64_t tex0);

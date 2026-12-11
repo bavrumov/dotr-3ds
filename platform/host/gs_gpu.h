@@ -103,7 +103,7 @@ struct gs_hw_stats {
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;
     unsigned tex_live, tex_bytes, frame_tex_max; /* bytes; most drawn with in one frame */
     unsigned syncs;
-    uint64_t decode_us, hash_us;
+    uint64_t decode_us, hash_us, tile_us, flush_us; /* decode_us includes tiling and the cache flush */
 };
 extern unsigned gs_hw_mesh_clipped; /* mesh triangles cut at the near plane or w = 0 */
 extern struct gs_hw_stats gs_hw_stats;

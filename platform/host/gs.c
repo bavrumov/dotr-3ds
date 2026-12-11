@@ -895,6 +895,28 @@ int gs_texels(uint64_t tex0, uint32_t x0, uint32_t y0, int w, int h, uint32_t *o
 }
 uint64_t gs_reg_texa(void) { return r.texa; }
 
+/* Every palette entry a T8 / T4 texture can use (32-bit CLUT) has alpha 0 or >= 0x80. */
+int gs_clut_alpha1(uint64_t tex0)
+{
+    uint32_t psm = bits(tex0, 20, 6), csa = bits(tex0, 56, 5);
+    int n = psm == PSMT8 || psm == PSMT8H ? 256 : 16;
+    static uint32_t m_gen = 0xffffffffu, m_sel;
+    static int m_v;
+    uint32_t sel = (uint32_t)n | (csa & 15) << 9 | bits(tex0, 51, 4) << 13;
+    if (m_gen == gs_clut_gen && m_sel == sel)
+        return m_v;
+    int v = bits(tex0, 51, 4) == PSMCT32; /* (a 24-bit CLUT: not decided here) */
+    for (int i = 0; i < n && v; i++) {
+        uint32_t a = clut32[n == 256 ? (uint32_t)i : (((csa & 15) * 16 + (uint32_t)i) & 255)] >> 24;
+        if (a != 0 && a < 0x80)
+            v = 0;
+    }
+    m_gen = gs_clut_gen;
+    m_sel = sel;
+    m_v = v;
+    return v;
+}
+
 uint64_t gs_clut_hash(uint64_t tex0)
 {
     uint32_t psm = bits(tex0, 20, 6), cpsm = bits(tex0, 51, 4), csa = bits(tex0, 56, 5);

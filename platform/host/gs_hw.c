@@ -246,15 +246,25 @@ static uint32_t strip[1024 * 8];
 static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, int h);
 static void sync_gpu(void);
 
+static void *tex_decode_fmt(uint64_t tex0, const struct win *wn, unsigned *bytes, int fmt);
 static void *tex_decode(uint64_t tex0, const struct win *wn, unsigned *bytes)
 {
     uint32_t psm = bits(tex0, 20, 6), cpsm = bits(tex0, 51, 4);
-    int w = (int)(wn->w < 8 ? 8 : wn->w), h = (int)(wn->h < 8 ? 8 : wn->h);
     /* 16-bit colour whose alphas (TEXA's TA0 / TA1) are 0 or >= 1.0 fits RGBA5551 */
     uint64_t texa = gs_reg_texa();
     int c16 = psm == PSMCT16 || psm == PSMCT16S || (is_paletted(psm) && cpsm != PSMCT32 && cpsm != PSMCT24);
+    /* a 32-bit palette whose alphas are all 0 or >= 1.0 fits RGBA5551 too: half the bytes, so the
+     * cache holds twice the textures (colour drops to 5 bits a channel) */
+    if (is_paletted(psm) && (cpsm == PSMCT32 || cpsm == PSMCT24) && gs_clut_alpha1(tex0))
+        return tex_decode_fmt(tex0, wn, bytes, GPU_FMT_RGBA5551);
     uint32_t ta0 = bits(texa, 0, 8), ta1 = bits(texa, 32, 8);
     int fmt = c16 && (ta0 == 0 || ta0 >= 0x80) && (ta1 == 0 || ta1 >= 0x80) ? GPU_FMT_RGBA5551 : GPU_FMT_RGBA8;
+    return tex_decode_fmt(tex0, wn, bytes, fmt);
+}
+
+static void *tex_decode_fmt(uint64_t tex0, const struct win *wn, unsigned *bytes, int fmt)
+{
+    int w = (int)(wn->w < 8 ? 8 : wn->w), h = (int)(wn->h < 8 ? 8 : wn->h);
     *bytes = (unsigned)(w * h * (fmt == GPU_FMT_RGBA8 ? 4 : 2));
     int synced = 0;
     for (;;) {
@@ -298,7 +308,9 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
     int fast = (int)wn->w == w && (int)wn->h == h && !getenv_slow();
     for (int y0 = 0; y0 < h; y0 += 8) {
         if (fast && gs_texels(tex0, wn->x, wn->y + (uint32_t)y0, w, 8, strip)) {
+            uint64_t t1 = now_us();
             be->tex_strip(hw, y0, strip);
+            gs_hw_stats.tile_us += now_us() - t1;
             continue;
         }
         for (int y = 0; y < 8; y++) {
@@ -312,7 +324,9 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
         }
         be->tex_strip(hw, y0, strip);
     }
+    uint64_t t2 = now_us();
     be->tex_done(hw);
+    gs_hw_stats.flush_us += now_us() - t2;
     gs_hw_stats.decode_us += now_us() - t0;
     gs_hw_stats.texels += (unsigned)(w * h);
     WD(was);

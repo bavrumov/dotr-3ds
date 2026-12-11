@@ -19,7 +19,7 @@
 #include "gs_shbin.h"
 #include "watchdog.h"
 
-#define VCAP 30000
+#define VCAP 12000 /* full buffers sync and start over (gs_hw restart_buffers) */
 #define DISPLAY_TRANSFER_FLAGS                                                                     \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |               \
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
@@ -34,7 +34,7 @@ static int bound = -1; /* 0: the 2D program is bound, 1: the mesh program */
 static struct {
     int pos, light, ka, kb, amb, cmax, ktex, misc;
 } mu; /* mesh.v.pica's uniform registers */
-#define MCAP 30000
+#define MCAP 20000
 static struct gpu_mesh_vertex *mvbo;
 static int mvbo_hi;
 static struct gpu_vertex *vbo;

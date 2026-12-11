@@ -307,6 +307,8 @@ static void gs_report(void)
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
                h->tex_evict, h->tex_fail, h->tex_live, h->tex_bytes / 1024, h->frame_tex_max / 1024);
+        printf("[gpu] texture decode split: tiling %.1f ms, cache flush %.1f ms (the rest reads texels)\n",
+               h->tile_us / 1000.0, h->flush_us / 1000.0);
 #ifdef __3DS__
         printf("[gpu] GPU drawing time: mean %.2f ms, max %.2f ms\n", gpu_ms_sum / n, gpu_ms_max);
 #endif
@@ -1189,7 +1191,8 @@ static void wd_stop(void)
 
 int main(int argc, char **argv)
 {
-    gfxInitDefault();
+    /* screen framebuffers in VRAM: the linear heap (8 MB) is the texture cache's (see gs_hw) */
+    gfxInit(GSP_BGR8_OES, GSP_BGR8_OES, true);
     /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
      * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
      * step with docs/controls.md and pad_from_3ds. */
