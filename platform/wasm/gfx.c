@@ -179,6 +179,7 @@ int func_00185578(int mode, int timeout) /* sceGsSyncPath: finish the pending tr
     (void)mode;
     (void)timeout;
     dotr_gfx_poll();
+    host_gs_sync();
     return 0;
 }
 

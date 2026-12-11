@@ -42,6 +42,9 @@ DOTR_IMPORT(host_draw_wanted) int host_draw_wanted(void);
  * 0x1000a000 GIF): qwc quadwords at addr, or with qwc 0 a source chain whose first tag is at addr.
  * The host walks it and draws what reaches the GS. */
 DOTR_IMPORT(host_dma) void host_dma(uint32_t chan, uint32_t addr, uint32_t qwc);
+/* The GS sync (sceGsSyncPath): returns once the host has finished reading every transfer kicked so
+ * far, so the game may reuse those buffers (the host may read them on another thread). */
+DOTR_IMPORT(host_gs_sync) void host_gs_sync(void);
 
 /* ---- logging ---- */
 void dotr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

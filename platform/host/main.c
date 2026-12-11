@@ -246,6 +246,14 @@ static u64 gs_us_draw, gs_us_nodraw;
 static int gs_frames_draw, gs_frames_nodraw;
 static u32 gs_us_draw_max;
 
+void w2c_env_host_gs_sync(struct w2c_env *env)
+{
+    (void)env;
+    u64 t0 = host_us();
+    gs_thread_sync();
+    gs_us_frame += (u32)(host_us() - t0);
+}
+
 void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 {
     (void)env;
@@ -630,6 +638,7 @@ static void render_frame_end(void)
     }
     render_gpu_ms = g;
     gs_stats_reset();
+    gs_dirty_frame_end();
 }
 static void render_set_draw(int draw, int trace)
 {
@@ -689,7 +698,8 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         }
     }
     gs_us_frame = 0;
-    gs_dirty_frame_end();
+    if (!gs_thread_mode) /* threaded: the render thread does it as it finishes the frame */
+        gs_dirty_frame_end();
     int next_trace = trace_frame >= 0 && f + 1 == trace_frame;
     if (!gs_thread_mode) {
         gs_stats_reset();
@@ -1097,6 +1107,16 @@ static int run_boot(u32 frames, u32 verbose)
     return (int)w2c_game_dotr_boot(&game, frames, verbose);
 }
 
+static struct { int boot, frames, verbose, duel, ai0, ai1, deck0, deck1; } game_args;
+static int run_game(void) /* the game's thread when graphics have their own (gs_thread_run_game) */
+{
+    WD("game");
+    return game_args.boot ? run_boot((u32)game_args.frames, (u32)game_args.verbose)
+                          : run_duel((u32)game_args.duel, (u32)game_args.ai0, (u32)game_args.ai1,
+                                     (u32)game_args.deck0, (u32)game_args.deck1, (u32)game_args.frames,
+                                     (u32)game_args.verbose);
+}
+
 static int run(int argc, char **argv)
 {
     const char *elf = DOTR_DEFAULT_ELF, *iso = NULL;
@@ -1182,14 +1202,21 @@ static int run(int argc, char **argv)
     if (gpu_on)
         gs_hw_init(gs_sim_backend());
 #endif
-    { /* DOTR_GS_THREAD: 0 graphics on the game thread, 1 through the queue on it (a check), 2 on a
-       * second thread (3DS: core 1). Default 0: on the O3DS the queue's copy (~1.2 MB a frame, 23-33
-       * ms) and core 1's slower replay made the two-core mode slower (108-119 vs 68-104 ms a
-       * frame); hold Y at launch for it. */
+    { /* DOTR_GS_THREAD: 0 graphics on the game thread, 1 through the queue on it (a check), 2 on two
+       * threads: the game on a new one (3DS: core 1, 80% of it is ours) and graphics on this one
+       * (core 0), with kicks by reference (gs_thread.c). Default: 2 on the 3DS (hold Y at launch for
+       * one core), 0 on the Mac. DOTR_GS_SWAP=0: the old layout (graphics on the new thread);
+       * DOTR_GS_COPY=1: the old copying queue (it lost on the O3DS: 108-119 vs 68-104 ms a frame). */
+#ifdef __3DS__
+        int mode = GS_THREAD_ON;
+#else
         int mode = GS_THREAD_OFF;
+#endif
         if (getenv("DOTR_GS_THREAD"))
             mode = atoi(getenv("DOTR_GS_THREAD"));
-        if (mode && gpu_on && gs_thread_start(mode, 4u << 20, render_frame_end, render_set_draw, NULL) &&
+        gs_thread_swap = !getenv("DOTR_GS_SWAP") || atoi(getenv("DOTR_GS_SWAP"));
+        uint32_t ring = getenv("DOTR_GS_COPY") ? 4u << 20 : 256u << 10; /* by reference: 32 bytes a kick */
+        if (mode && gpu_on && gs_thread_start(mode, ring, render_frame_end, render_set_draw, NULL) &&
             gs_thread_mode == GS_THREAD_ON)
             gs_poll_hook = NULL; /* the buttons belong to the game thread */
     }
@@ -1209,9 +1236,9 @@ static int run(int argc, char **argv)
     mac_prof_start();
 #endif
     u64 start = host_ms();
-    int result = boot ? run_boot((u32)frames, (u32)verbose)
-                      : run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
-                                 (u32)verbose);
+    game_args.boot = boot, game_args.frames = frames, game_args.verbose = verbose, game_args.duel = duel;
+    game_args.ai0 = ai0, game_args.ai1 = ai1, game_args.deck0 = deck0, game_args.deck1 = deck1;
+    int result = gs_thread_run_game(run_game);
     gs_thread_stop();
 #ifndef __3DS__
     mac_prof_stop();
@@ -1256,6 +1283,7 @@ static const devoptab_t *console_out, *console_err;
 /* The bottom screen's pinned header (row 0: live speed, rows 1-4: controls) and the scrolling log. */
 static PrintConsole con_header, con_bottom;
 static int hud_ready;
+static LightLock con_lock; /* the game and render threads both print */
 /* Row 0, once a second: frames shown per second, mean ms per frame, game frames per second. Written
  * straight to the console (not the log, no scrolling): well under 0.1 ms a frame. */
 static void hud_frame(u32 total_us, int drawn)
@@ -1270,9 +1298,11 @@ static void hud_frame(u32 total_us, int drawn)
     char line[64];
     int n = snprintf(line, sizeof line, "\x1b[1;1H\x1b[32m%4.1f fps shown %4.0f ms %4.1f game fps\x1b[0m",
                      shown * 1e6 / (double)us, us / 1e3 / frames, frames * 1e6 / (double)us);
+    LightLock_Lock(&con_lock);
     consoleSelect(&con_header);
     console_out->write_r(_REENT, NULL, line, (size_t)n);
     consoleSelect(&con_bottom);
+    LightLock_Unlock(&con_lock);
     us = 0;
     frames = shown = 0;
 }
@@ -1281,12 +1311,14 @@ static ssize_t tee_write(const devoptab_t *console, struct _reent *r, void *fd, 
 {
     const char *was = wd_where;
     WD("log write");
+    LightLock_Lock(&con_lock);
     if (log_file) {
         fwrite(ptr, 1, len, log_file);
         fflush(log_file);
         fsync(fileno(log_file)); /* commit to the card: a crash shouldn't lose the log's tail */
     }
     ssize_t n = console->write_r(r, fd, ptr, len);
+    LightLock_Unlock(&con_lock);
     WD(was);
     return n;
 }
@@ -1417,7 +1449,7 @@ int main(int argc, char **argv)
            "\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
            "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
-           "hold at launch: L duel R bench Y 2-core\n"
+           "hold at launch: L duel R bench Y 1-core\n"
            "----------------------------------------");
     bottom = header;
     consoleSetWindow(&bottom, 0, 6, 40, 24);
@@ -1434,6 +1466,7 @@ int main(int argc, char **argv)
     tee_out.write_r = tee_out_write;
     tee_err = *console_err;
     tee_err.write_r = tee_err_write;
+    LightLock_Init(&con_lock);
     devoptab_list[STD_OUT] = &tee_out;
     devoptab_list[STD_ERR] = &tee_err;
     hud_ready = 1;
@@ -1469,9 +1502,9 @@ int main(int argc, char **argv)
         return 0;
     }
     int duel_test = (hidKeysHeld() & KEY_L) != 0;
-    if (hidKeysHeld() & KEY_Y) { /* compare: graphics on the second core (render queue) */
-        setenv("DOTR_GS_THREAD", "2", 1);
-        printf("[host] Y held: graphics on the second core (render queue)\n");
+    if (hidKeysHeld() & KEY_Y) { /* compare: everything on one core */
+        setenv("DOTR_GS_THREAD", "0", 1);
+        printf("[host] Y held: one core (game and graphics on core 0)\n");
     }
     char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
                          (char *)"0", NULL};

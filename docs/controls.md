@@ -15,7 +15,7 @@ Also shown on the 3DS bottom screen. The mapping lives in `pad_from_3ds` in `pla
 | SELECT | SELECT | |
 | L + R + START | — | Quit |
 | Hold L at launch | — | Run the AI-vs-AI test duel instead of the game |
-| Hold Y at launch | — | Graphics on the second core (render queue, one frame of added latency); slower on the O3DS for now, kept for comparison |
+| Hold Y at launch | — | One core (game and graphics both on core 0), for comparison; the default runs the game on core 1 and graphics on core 0 |
 
 The bottom screen's top row shows the speed, updated once a second: frames shown per second, mean ms per frame, and game frames per second.
 

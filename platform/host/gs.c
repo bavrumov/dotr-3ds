@@ -579,13 +579,15 @@ static uint32_t dirty_epoch = 1, page_written[8192];
 unsigned long long gs_upload_unread; /* transfers whose checksum was reused (pages clean) */
 void gs_dirty_frame_end(void)
 {
+    /* (the game may be storing flags on another thread meanwhile: take each word atomically, so a
+     * flag set while folding is either folded now or left for the next frame) */
     uint32_t *w = (uint32_t *)dotr_dirty;
     for (unsigned i = 0; i < 8192 / 4; i++)
-        if (w[i]) {
+        if (__atomic_load_n(&w[i], __ATOMIC_RELAXED)) {
+            uint32_t v = __atomic_exchange_n(&w[i], 0, __ATOMIC_ACQ_REL);
             for (unsigned k = 0; k < 4; k++)
-                if (dotr_dirty[i * 4 + k])
+                if ((v >> (k * 8)) & 0xff)
                     page_written[i * 4 + k] = dirty_epoch;
-            w[i] = 0;
         }
     dirty_epoch++;
 }

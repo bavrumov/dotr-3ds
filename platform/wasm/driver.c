@@ -174,8 +174,11 @@ int dotr_boot(int max_frames, int verbose)
                 duel_lp1 = lp1;
             }
             if (phase != duel_phase) {
-                if (verbose)
-                    dotr_log("[frame %5d] phase %d (%s)\n", f, phase, phase_name(phase));
+                /* how a duel ends (84-98) or a surrender (35-38) is always worth a line: a win with
+                 * both sides at full LP was seen once (a deck leader vanished) */
+                if (verbose || phase >= 84 || (phase >= 35 && phase <= 38))
+                    dotr_log("[frame %5d] phase %d (%s); turn side %d; LP %d / %d\n", f, phase, phase_name(phase),
+                             turn, lp0, lp1);
                 duel_phase = phase;
             }
         }
