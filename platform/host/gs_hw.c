@@ -212,16 +212,25 @@ static void tex_free(struct tex *t)
     free(t);
 }
 
-/* Free the least recently used texture the GPU is done with. 0 if there is none. */
+/* Free a texture the GPU is done with: the least recently used, unless every candidate was drawn
+ * with in the last frame or two (a frame that needs more than the budget). Then the most recently
+ * used goes: under LRU, a working set past the budget evicts each texture just before it is drawn
+ * again, and every texture is decoded every frame; this way only the overflow is. 0 if none. */
 static int tex_evict(void)
 {
-    struct tex **best = NULL;
+    struct tex **best = NULL, **mru = NULL;
     for (int b = 0; b < TEX_BUCKETS; b++)
         for (struct tex **pp = &buckets[b]; *pp; pp = &(*pp)->next)
-            if ((*pp)->use_no < sync_no && (!best || (*pp)->use_no < (*best)->use_no))
-                best = pp;
+            if ((*pp)->use_no < sync_no) {
+                if (!best || (*pp)->use_no < (*best)->use_no)
+                    best = pp;
+                if (!mru || (*pp)->use_no > (*mru)->use_no)
+                    mru = pp;
+            }
     if (!best)
         return 0;
+    if ((*best)->use_no + 2 >= sync_no)
+        best = mru;
     struct tex *t = *best;
     *best = t->next;
     tex_free(t);
@@ -230,7 +239,8 @@ static int tex_evict(void)
 }
 
 /* Cached textures are kept under this many bytes (on the 3DS, in its 8 MB linear heap). */
-static unsigned tex_budget = 4u << 20;
+static unsigned tex_budget = 5u << 20;
+void gs_hw_set_tex_budget(unsigned bytes) { tex_budget = bytes; }
 
 static uint32_t strip[1024 * 8];
 static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, int h);
@@ -266,6 +276,14 @@ static void *tex_decode(uint64_t tex0, const struct win *wn, unsigned *bytes)
     }
 }
 
+static int getenv_slow(void) /* debug: GS_HW_SLOW_DECODE=1 decodes texel by texel */
+{
+    static int v = -1;
+    if (v < 0)
+        v = getenv("GS_HW_SLOW_DECODE") != NULL;
+    return v;
+}
+
 static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, int h)
 {
     static int dbg = -1;
@@ -277,7 +295,12 @@ static void decode_into(void *hw, uint64_t tex0, const struct win *wn, int w, in
     const char *was = wd_where;
     WD("tex decode");
     uint64_t t0 = now_us();
+    int fast = (int)wn->w == w && (int)wn->h == h && !getenv_slow();
     for (int y0 = 0; y0 < h; y0 += 8) {
+        if (fast && gs_texels(tex0, wn->x, wn->y + (uint32_t)y0, w, 8, strip)) {
+            be->tex_strip(hw, y0, strip);
+            continue;
+        }
         for (int y = 0; y < 8; y++) {
             uint32_t gy = wn->y + (uint32_t)(y0 + y) * wn->h / (uint32_t)h;
             uint32_t *row = &strip[y * w];

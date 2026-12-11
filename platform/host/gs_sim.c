@@ -237,8 +237,19 @@ static void triangle(const struct gpu_state *st, const struct gpu_vertex *v)
         }
 }
 
+/* SIM_NULL=1: rasterize nothing, so a run measures only the host's work (gs_hw, textures, VU1) */
+static int sim_null(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = getenv("SIM_NULL") != NULL;
+    return v;
+}
+
 static void draw(const struct gpu_state *st, int first, int count)
 {
+    if (sim_null())
+        return;
     if (gs_sim_trace)
         printf("[sim] draw %d+%d tex %p comb %d blend %d eq %d src %d dst %d afunc %d aref %d z %d/%d cw %d "
                "v0 (%.1f,%.1f) st (%.3f,%.3f) rgba %02x%02x%02x%02x\n",
@@ -347,6 +358,8 @@ static void mesh_triangle(const struct gpu_state *st, const struct clipv *a, con
 
 static void mesh_draw(const struct gpu_state *st, const struct gpu_mesh_unif *u, int prim, int first, int count)
 {
+    if (sim_null())
+        return;
     static struct clipv cv[4096];
     if (count > 4096)
         count = 4096;

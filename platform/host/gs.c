@@ -816,6 +816,83 @@ static uint32_t texel(uint64_t tex0, uint32_t x, uint32_t y)
 }
 
 uint32_t gs_texel(uint64_t tex0, uint32_t x, uint32_t y) { return texel(tex0, x, y); }
+
+static inline uint32_t dbl_alpha(uint32_t c) /* alpha doubled (0x80 -> 255), as gs_hw stores it */
+{
+    uint32_t a = c >> 24;
+    return (c & 0xffffff) | (a >= 128 ? 255u : a * 2) << 24;
+}
+
+/* Texels (x0..x0+w-1, y0..y0+h-1) of a texture as gs_texel gives them, alpha doubled, row by row
+ * into out (w per row): the paletted and 32-bit formats with the address arithmetic hoisted out
+ * of the loop and the palette expanded once. 0 for the formats it does not do (the caller then
+ * goes texel by texel). */
+int gs_texels(uint64_t tex0, uint32_t x0, uint32_t y0, int w, int h, uint32_t *out)
+{
+    uint32_t tbp = bits(tex0, 0, 14), tbw = bits(tex0, 14, 6), psm = bits(tex0, 20, 6);
+    if (x0 + (uint32_t)w > 2048 || y0 + (uint32_t)h > 2048 || !tbw)
+        return 0;
+    if (psm != PSMT8 && psm != PSMT4 && psm != PSMCT32)
+        return 0;
+    if (npend) /* deferred uploads under the rectangle: written out first (pages are >= 64 x 32 texels) */
+        for (uint32_t y = y0;; y += 16) {
+            uint32_t yy = y < y0 + (uint32_t)h ? y : y0 + (uint32_t)h - 1;
+            for (uint32_t x = x0;; x += 32) {
+                uint32_t xx = x < x0 + (uint32_t)w ? x : x0 + (uint32_t)w - 1;
+                PX_NEED(tbp, tbw, psm, xx, yy);
+                if (xx == x0 + (uint32_t)w - 1)
+                    break;
+            }
+            if (yy == y0 + (uint32_t)h - 1)
+                break;
+        }
+    if (psm == PSMCT32) {
+        for (int j = 0; j < h; j++) {
+            uint32_t y = y0 + (uint32_t)j, *o = out + j * w;
+            for (int i = 0; i < w; i++)
+                o[i] = dbl_alpha(vram[addr32(tbp, tbw, x0 + (uint32_t)i, y, 0)]);
+        }
+        return 1;
+    }
+    uint32_t cpsm = bits(tex0, 51, 4), csa = bits(tex0, 56, 5);
+    int n = psm == PSMT8 ? 256 : 16;
+    uint32_t pal[256];
+    for (int i = 0; i < n; i++) {
+        uint32_t c;
+        if (cpsm == PSMCT32 || cpsm == PSMCT24)
+            c = clut32[n == 256 ? (uint32_t)i : (((csa & 15) * 16 + (uint32_t)i) & 255)];
+        else
+            c = expand16(clut16[n == 256 ? (uint32_t)i : ((csa * 16 + (uint32_t)i) & 511)], r.texa);
+        pal[i] = dbl_alpha(c);
+    }
+    if (psm == PSMT8) {
+        uint32_t hb = tbw >> 1;
+        for (int j = 0; j < h; j++) {
+            uint32_t y = y0 + (uint32_t)j, *o = out + j * w;
+            uint32_t prow = (y >> 6) * hb, br = (y >> 4) & 3;
+            const uint8_t *col = column8[y & 15];
+            for (int i = 0; i < w; i++) {
+                uint32_t x = x0 + (uint32_t)i;
+                uint32_t block = tbp + (prow + (x >> 7)) * 32 + block32[br][(x >> 4) & 7];
+                o[i] = pal[VRAM8[(block * 256 + col[x & 15]) & 0x3fffff]];
+            }
+        }
+    } else {
+        uint32_t hb = tbw >> 1;
+        for (int j = 0; j < h; j++) {
+            uint32_t y = y0 + (uint32_t)j, *o = out + j * w;
+            uint32_t prow = (y >> 7) * hb, br = (y >> 4) & 7, hi = (y & 8) ? 256 : 0;
+            const uint16_t *col = column4_half[y & 7];
+            for (int i = 0; i < w; i++) {
+                uint32_t x = x0 + (uint32_t)i;
+                uint32_t block = tbp + (prow + (x >> 7)) * 32 + block16[br][(x >> 5) & 3];
+                uint32_t nib = (block * 512 + col[x & 31] + hi) & 0x7fffff;
+                o[i] = pal[(VRAM8[nib >> 1] >> ((nib & 1) * 4)) & 15];
+            }
+        }
+    }
+    return 1;
+}
 uint64_t gs_reg_texa(void) { return r.texa; }
 
 uint64_t gs_clut_hash(uint64_t tex0)

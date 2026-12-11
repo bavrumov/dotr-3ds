@@ -999,6 +999,15 @@ static int run(int argc, char **argv)
     gs_poll_hook = poll_keys;
     gpu_on = 1;
     gs_hw_init(gs_c3d_backend());
+    { /* the texture cache: what the linear heap has left, less room for the screenshot buffer,
+       * citro3D's command buffers and allocator slack */
+        u32 lin = linearSpaceFree(), budget = lin > (3u << 20) + (1u << 20) ? lin - (1u << 20) : 3u << 20;
+        if (budget > (6u << 20))
+            budget = 6u << 20;
+        if (!getenv("GS_HW_BUDGET_KB"))
+            gs_hw_set_tex_budget(budget);
+        printf("[gpu] linear heap free %lu KB; texture cache %lu KB\n", (unsigned long)(lin >> 10), (unsigned long)(budget >> 10));
+    }
 #else
     if (gpu_on)
         gs_hw_init(gs_sim_backend());
