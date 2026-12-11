@@ -42,6 +42,10 @@ struct gs_upload_stats {
 extern struct gs_upload_stats gs_upload_stats;
 /* 1: whole-page uploads from main RAM are deferred (see trx_defer in gs.c) */
 extern int gs_upload_defer;
+/* 1: an upload from unchanged RAM pages reuses its checksum (segmem.h dotr_dirty) */
+extern int gs_upload_unread_ok;
+extern unsigned long long gs_upload_unread;
+void gs_dirty_frame_end(void); /* each frame end: fold the written-page flags into their epochs */
 
 extern int gs_vu1;
 /* 1: VU1 batches go to the GPU's vertex shader (vu1_hle.c, gs_hw.c); used when gs_vu1 is 0. */

@@ -27,6 +27,20 @@ uint32_t dotr_segmem_stack_low(uint32_t data_end, uint32_t stack_top);
 #define DOTR_SEG_ADDR(addr, n) ((uint8_t *)(dotr_seg[(uint32_t)(addr) >> 24] + (uint32_t)(addr)))
 #endif
 
+/* Written-page flags for PS2 RAM, 4 KB pages (index = address bits 12-24, so the uncached mirrors
+ * share them; other regions alias harmlessly: a flag only costs a recheck). Every game store sets
+ * one (tools/patch_wasm2c.py), and so does host code writing game memory (dotr_mark). gs.c uses
+ * them to skip re-reading texture uploads whose source pages were not written. */
+extern uint8_t dotr_dirty[8192];
+#define DOTR_DIRTY(addr) (dotr_dirty[((uint32_t)(addr) >> 12) & 0x1fffu] = 1)
+static inline void dotr_mark(uint32_t address, uint32_t length)
+{
+    if (!length)
+        return;
+    for (uint32_t p = address >> 12, e = (address + length - 1) >> 12; p <= e; p++)
+        dotr_dirty[p & 0x1fffu] = 1;
+}
+
 /* Host pointer for a PS2 address (host code: disc reads, WASI imports, the ELF loader). */
 static inline uint8_t *dotr_ptr(uint32_t address, uint32_t length)
 {

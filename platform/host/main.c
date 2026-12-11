@@ -263,9 +263,10 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 static void gs_report(void)
 {
     vu1_report();
-    printf("[gs] uploads: %llu transfers, %.1f MB; skipped as identical: %llu (%.1f MB)\n",
+    printf("[gs] uploads: %llu transfers, %.1f MB; skipped as identical: %llu (%.1f MB); checksums reused "
+           "(source pages unwritten) %llu\n",
            gs_upload_stats.transfers, (double)gs_upload_stats.words * 4 / 1048576.0, gs_upload_stats.skipped,
-           (double)gs_upload_stats.skipped_words * 4 / 1048576.0);
+           (double)gs_upload_stats.skipped_words * 4 / 1048576.0, gs_upload_unread);
     {
         extern unsigned long long gs_unpack_skipped;
         printf("[gs] deferred uploads: %llu (%.1f MB); pages written out later %llu, lost %llu (source changed); "
@@ -463,10 +464,10 @@ static void prof_report_tab(typeof(prof[0]) *tab, volatile unsigned *ptotal, con
     unsigned total = *ptotal;
     if (!total)
         return;
-    char line[512];
+    char line[768];
     int used = snprintf(line, sizeof line, "[prof] %s%u samples:", name, total);
     unsigned done[PROF_SLOTS] = {0};
-    for (int r = 0; r < 12; r++) { /* the largest first */
+    for (int r = 0; r < 16; r++) { /* the largest first */
         int best = -1;
         for (int k = 0; k < PROF_SLOTS && tab[k].where; k++)
             if (!done[k] && tab[k].n && (best < 0 || tab[k].n > tab[best].n))
@@ -619,6 +620,7 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         }
     }
     gs_us_frame = 0;
+    gs_dirty_frame_end();
     int next_trace = trace_frame >= 0 && f + 1 == trace_frame;
     if (!gs_thread_mode) {
         gs_stats_reset();
@@ -727,6 +729,8 @@ u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
         return 0;
     memcpy(dotr_ptr(sector, 4), &s, 4);
     memcpy(dotr_ptr(size, 4), &n, 4);
+    dotr_mark(sector, 4);
+    dotr_mark(size, 4);
     return 1;
 }
 
@@ -741,12 +745,12 @@ u32 w2c_env_host_mc(struct w2c_env *env, u32 op, u32 port, u32 a, u32 b, u32 c, 
     case 2: r = dotr_mc_open((int)port, (const char *)dotr_ptr(a, 1), (int)b); break;
     case 3: r = dotr_mc_close((int)a); break;
     case 4: r = dotr_mc_seek((int)a, (int)b, (int)c); break;
-    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); break;
+    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); dotr_mark(b, c); break;
     case 6: r = dotr_mc_write((int)a, dotr_ptr(b, c), (int)c); break;
     case 10: r = dotr_mc_flush((int)a); break;
     case 11: r = dotr_mc_mkdir((int)port, (const char *)dotr_ptr(a, 1)); break;
     case 12: r = dotr_mc_chdir((int)port, (const char *)dotr_ptr(a, 1)); break;
-    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); break;
+    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); dotr_mark(c, 64 * b); break;
     default: r = -1; break;
     }
     static const char *const names[14] = {0, 0, "open", "close", "seek", "read", "write", 0, 0, 0,
@@ -763,6 +767,7 @@ u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst,
     u64 t0 = host_us();
     WD("disc");
     u32 n = (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
+    dotr_mark(dst, length);
     WD("game");
     io_us += (u32)(host_us() - t0);
     io_bytes += n;
@@ -790,6 +795,7 @@ u32 w2c_wasi__snapshot__preview1_fd_write(struct w2c_wasi__snapshot__preview1 *w
         total += len;
     }
     memcpy(dotr_ptr(written, 4), &total, 4);
+    dotr_mark(written, 4);
     return 0;
 }
 u32 w2c_wasi__snapshot__preview1_fd_close(struct w2c_wasi__snapshot__preview1 *w, u32 fd)
@@ -816,6 +822,7 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(struct w2c_wasi__snapshot__previ
     (void)precision;
     u64 ns = host_ms() * 1000000ull;
     memcpy(dotr_ptr(out, 8), &ns, 8);
+    dotr_mark(out, 8);
     return 0;
 }
 
@@ -911,6 +918,7 @@ static void load_elf(const char *path)
         if (fread(dotr_ptr(vaddr, filesz), 1, filesz, f) != filesz)
             die("short ELF segment");
         memset(dotr_ptr(vaddr, memsz) + filesz, 0, memsz - filesz);
+        dotr_mark(vaddr, memsz);
         printf("[host] loaded ELF segment 0x%06x-0x%06x (%u bytes from file)\n", (unsigned)vaddr,
                (unsigned)(vaddr + memsz), (unsigned)filesz);
     }
@@ -1073,6 +1081,8 @@ static int run(int argc, char **argv)
         model_skip = 0;
     if (getenv("DOTR_NO_DEFER")) /* compare: write every upload at once */
         gs_upload_defer = 0;
+    if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
+        gs_upload_unread_ok = 0;
     if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
         gs_vu1 = 0;
         gs_vu1_hle = 1;

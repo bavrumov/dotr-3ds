@@ -723,7 +723,10 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
         if (frame_no == debug_frame())
             printf("[gpu] prim %d fst %d u %.1f..%.1f v %.1f..%.1f -> %u,%u %ux%u\n", kind, fst, ulo, uhi, vlo, vhi,
                    wn.x, wn.y, wn.w, wn.h);
+        const char *was = wd_where;
+        WD("tex lookup");
         st.tex = tex_lookup(cx->tex0, &wn);
+        WD(was);
         if (!st.tex)
             return;
         if (wn.w != tw)

@@ -34,6 +34,7 @@ static struct region regions[] = {
 static const uint32_t ram_mirrors[] = {0x20000000u, 0x30000000u};
 
 uintptr_t dotr_seg[256];
+uint8_t dotr_dirty[8192];
 static struct region *seg_region[256];
 
 static void fail(const char *what, uint32_t a)

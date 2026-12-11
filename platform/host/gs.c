@@ -294,6 +294,8 @@ static void load_clut(uint64_t tex0)
     last_texclut = r.texclut;
     last_gen0 = gs_page_gen[pg0];
     last_gen1 = gs_page_gen[pg1];
+    const char *was = wd_where;
+    WD("clut load");
     int changed = 0;
     for (int i = 0; i < n; i++) {
         uint32_t x, y;
@@ -324,6 +326,7 @@ static void load_clut(uint64_t tex0)
     }
     if (changed)
         gs_clut_gen++;
+    WD(was);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -511,6 +514,7 @@ static void trx_write_(const uint32_t *q, int words)
  * was written, VRAM already holds it and the write is skipped. Page generations move with every
  * content change (uploads and local copies), so a skip never leaves stale texels. */
 int gs_upload_skip = 1;
+int gs_upload_unread_ok = 1; /* reuse checksums of unchanged sources (DOTR_NO_UNREAD=1: off) */
 struct gs_upload_stats gs_upload_stats;
 static uint64_t trx_key[3]; /* BITBLTBUF (destination), TRXPOS, TRXREG of the current transfer */
 static uint32_t trx_need;   /* its size in words */
@@ -519,6 +523,42 @@ static struct {
     uint64_t key[3];
     uint32_t h1, h2, gens;
 } upc[UPC];
+#define SRCM 4096
+static struct {
+    const uint32_t *src; /* a source the checksum was taken of, and the epoch it was taken in */
+    uint32_t words, epoch, h1, h2;
+} srcm[SRCM];
+
+/* Source pages unchanged since a checksum (segmem.h dotr_dirty): each frame end moves the pages
+ * written that frame into page_written (the epoch they were last written in). A source whose pages
+ * are all clean now and were last written before the checksum's epoch still holds those bytes,
+ * so the checksum stands without reading 1+ MB a frame again. */
+static uint32_t dirty_epoch = 1, page_written[8192];
+unsigned long long gs_upload_unread; /* transfers whose checksum was reused (pages clean) */
+void gs_dirty_frame_end(void)
+{
+    uint32_t *w = (uint32_t *)dotr_dirty;
+    for (unsigned i = 0; i < 8192 / 4; i++)
+        if (w[i]) {
+            for (unsigned k = 0; k < 4; k++)
+                if (dotr_dirty[i * 4 + k])
+                    page_written[i * 4 + k] = dirty_epoch;
+            w[i] = 0;
+        }
+    dirty_epoch++;
+}
+
+static int src_clean(const uint32_t *q, uint32_t words, uint32_t since)
+{
+    const uint8_t *ram = dotr_ptr(0, 1), *b = (const uint8_t *)q;
+    if (b < ram || b + (size_t)words * 4 > ram + (32u << 20) || dotr_ptr(0x01000000u, 1) != ram + 0x01000000u)
+        return 0;
+    uint32_t a = (uint32_t)(b - ram);
+    for (uint32_t p = a >> 12, e = (a + words * 4 - 1) >> 12; p <= e; p++)
+        if (dotr_dirty[p] || page_written[p] >= since)
+            return 0;
+    return 1;
+}
 
 /* A checksum of the generations of the pages the current transfer covers. */
 static uint32_t trx_gens(void)
@@ -729,9 +769,23 @@ static void trx_data(const uint32_t *q, int words)
     const char *was = wd_where;
     WD("upload hash");
     uint32_t h1, h2;
-    upload_hash(q, trx_need, &h1, &h2);
     uint32_t slot = (uint32_t)(((trx_key[0] ^ trx_key[1] * 31u ^ trx_key[2] * 131u) * 0x9e3779b97f4a7c15ull) >> 54) &
                     (UPC - 1);
+    /* the source's checksum, remembered by source address: reused while its pages stay unwritten */
+    uint32_t ss = (uint32_t)(((uintptr_t)q ^ trx_need * 0x9e3779b9u) * 0x9e3779b97f4a7c15ull >> 52) & (SRCM - 1);
+    if (gs_upload_unread_ok && srcm[ss].src == q && srcm[ss].words == trx_need &&
+        src_clean(q, trx_need, srcm[ss].epoch)) {
+        h1 = srcm[ss].h1; /* the same bytes as last time: no need to read them */
+        h2 = srcm[ss].h2;
+        gs_upload_unread++;
+    } else {
+        upload_hash(q, trx_need, &h1, &h2);
+        srcm[ss].src = q;
+        srcm[ss].words = trx_need;
+        srcm[ss].epoch = dirty_epoch;
+        srcm[ss].h1 = h1;
+        srcm[ss].h2 = h2;
+    }
     gs_upload_stats.transfers++;
     gs_upload_stats.words += trx_need;
     if (!memcmp(upc[slot].key, trx_key, sizeof trx_key) && upc[slot].h1 == h1 && upc[slot].h2 == h2 &&
@@ -1310,6 +1364,9 @@ static void vertex_kick(int draw)
             printf("[rtdump] %s before sprite z %x rgba %08x\n", path, (unsigned)v.z, (unsigned)pack(v.rgba));
         }
     }
+    const char *was = wd_where;
+    if (draw)
+        WD("gs prim");
     switch (prim) {
     case 0:
         if (draw) { if (gs_hw_prim) gs_hw_prim(0, &v, NULL, NULL, cx, attr); else fragment(cx, attr, v.x >> 4, v.y >> 4, v.z, pack(v.rgba), v.fog); }
@@ -1347,6 +1404,7 @@ static void vertex_kick(int draw)
         vcount = 0;
         break;
     }
+    WD(was);
 }
 
 static void gs_write(uint32_t reg, uint64_t v)
@@ -1462,6 +1520,8 @@ static void gif_feed(struct gif *g, const uint32_t *q, uint32_t n)
             fwrite(q, 16, n, gs_giflog_all);
         }
     }
+    const char *was = wd_where;
+    WD("gs gif packets");
     while (n) {
         if (!g->open) {
             uint64_t lo = (uint64_t)q[0] | (uint64_t)q[1] << 32;
@@ -1521,6 +1581,7 @@ static void gif_feed(struct gif *g, const uint32_t *q, uint32_t n)
                 g->open = 0;
         }
     }
+    WD(was);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -1599,12 +1660,13 @@ static void vif_mscal(int pc)
     gs_stats.mscal++;
     if (gs_vu1_check)
         vu1_hle_check_begin(pc);
+    const char *was = wd_where;
     WD("vu1 decode");
     if (gs_vu1)
         vu1_run(pc, xgkick);
     else if (gs_vu1_hle && (gs_draw || gs_vu1_check)) /* a skipped frame draws nothing: no need to decode */
         vu1_hle_run(pc, gs_mesh);
-    WD("gs");
+    WD(was);
 }
 
 /* One element of an UNPACK input stream: element k of size bits (32, 16, 8). */
@@ -1737,9 +1799,10 @@ static void vif_finish(void)
 {
     uint32_t cmd = (vif.cmd >> 24) & 0x7f, imm = vif.cmd & 0xffff;
     if ((cmd & 0x60) == 0x60) {
+        const char *was = wd_where;
         WD("vif unpack");
         vif_unpack(vif.buf, vif.got);
-        WD("gs");
+        WD(was);
     } else if (cmd == 0x4a) { /* MPG */
         uint32_t pairs = vif.got / 2;
         for (uint32_t p = 0; p < pairs; p++)
@@ -1824,6 +1887,8 @@ static const uint32_t *qptr(uint32_t addr, uint32_t qwc)
 
 static void send(int vif1, const uint32_t *q, uint32_t qwc)
 {
+    const char *was = wd_where;
+    WD(vif1 ? "gs vif stream" : "gs gif stream");
     if (!vif1) {
         gif_feed(&path3, q, qwc);
         return;
@@ -1837,10 +1902,11 @@ static void send(int vif1, const uint32_t *q, uint32_t qwc)
             vif.direct -= qw * 4;
         } else if (vif.need && !vif.direct && !vif.got && n - i >= vif.need && ((vif.cmd >> 24) & 0x60) == 0x60) {
             /* a whole UNPACK in this packet: straight from it, without the copy into vif.buf */
+            const char *was = wd_where;
             WD("vif unpack");
             vif.got = vif.need;
             vif_unpack(q + i, vif.need);
-            WD("gs");
+            WD(was);
             i += vif.need;
             vif.need = vif.got = 0;
         } else if (vif.need && !vif.direct) { /* command data (UNPACK, MPG, ...): bulk copy */
@@ -1854,6 +1920,7 @@ static void send(int vif1, const uint32_t *q, uint32_t qwc)
             vif_word(q[i++]);
         }
     }
+    WD(was);
 }
 
 void gs_send(int vif1, const uint32_t *q, uint32_t qwc) { send(vif1, q, qwc); }
@@ -1866,13 +1933,14 @@ void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc)
     if (gs_trace)
         printf("[gst] dma chan %08x addr %08x qwc %u\n", (unsigned)chan, (unsigned)addr, (unsigned)qwc);
     if (qwc) {
-        WD("gs");
         send(vif1, qptr(addr, qwc), qwc);
         return;
     }
     uint32_t tadr = addr, stack[2];
     int sp = 0;
+    const char *was = wd_where;
     for (int guard = 0; guard < 1 << 20; guard++) {
+        WD("gs dma chain");
         const uint32_t *tag = qptr(tadr, 1);
         uint32_t t0 = tag[0], taddr = tag[1];
         uint32_t n = t0 & 0xffff, id = (t0 >> 28) & 7;
@@ -1910,6 +1978,7 @@ void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc)
             break;
         tadr = next;
     }
+    WD(was);
 }
 
 /* ---------------------------------------------------------------------------------------------
