@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "gs_shbin.h"
+#define WD_RENDER
 #include "watchdog.h"
 
 #define VCAP 12000 /* full buffers sync and start over (gs_hw restart_buffers) */

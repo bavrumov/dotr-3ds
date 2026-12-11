@@ -36,11 +36,11 @@ void *func_00198790(void *dst, const void *src, int count) { return memcpy(dst, 
 void *func_0019c2b8(void *dst, const void *src, int count) { return memmove(dst, src, (size_t)count); } /* memcpy (28-byte ring records) */
 
 /* ---- heap (malloc 0x197bc0, free 0x197c18, memalign 0x197990) ----
- * A first-fit allocator over 8 MB outside the PS2 map (0x05000000-0x05800000; a duel uses about
+ * A first-fit allocator over 2 MB outside the PS2 map (0x05000000-0x05200000; a duel uses about
  * 128 KB), so game-visible addresses stay clear of RAM and the register windows. The host backs
  * exactly this range (platform/host/segmem.c). */
 #define HEAP_BASE 0x05000000u
-#define HEAP_END  0x05800000u
+#define HEAP_END  0x05200000u
 struct block { uint32_t size; uint32_t free; uint32_t pad[2]; }; /* 16-byte header */
 static int heap_ready;
 uint32_t dotr_heap_high = HEAP_BASE; /* end of the highest block ever handed out */

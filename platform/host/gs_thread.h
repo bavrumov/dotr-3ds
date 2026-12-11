@@ -1,0 +1,29 @@
+/* The render queue: graphics on a second thread (3DS core 1). See gs_thread.c. */
+#ifndef DOTR_GS_THREAD_H
+#define DOTR_GS_THREAD_H
+
+#include <stdint.h>
+
+enum { GS_THREAD_OFF, GS_THREAD_INLINE, GS_THREAD_ON };
+extern int gs_thread_mode;
+
+/* Called on the render thread: at each game frame's end (finish it), and when the game thread
+ * sets the next frame's draw flag. */
+typedef void (*gs_thread_frame_fn)(void);
+typedef void (*gs_thread_draw_fn)(int draw, int trace);
+typedef void (*gs_thread_init_fn)(void);
+
+/* Start the queue (bytes of ring). init runs on the render thread before anything else.
+ * Returns 0 if the queue could not be set up (graphics stay on the caller's thread). */
+int gs_thread_start(int mode, uint32_t bytes, gs_thread_frame_fn fn, gs_thread_draw_fn dfn, gs_thread_init_fn init);
+void gs_thread_dma(uint32_t chan, uint32_t addr, uint32_t qwc); /* host_dma */
+void gs_thread_frame(void);                 /* end of a game frame (at most one frame ahead: may wait) */
+void gs_thread_set_draw(int draw, int trace); /* the next frame's draw flag */
+void gs_thread_drain(void);                                     /* wait until all is replayed */
+void gs_thread_stop(void);
+
+extern volatile uint64_t gs_thread_busy_us;
+uint64_t gs_thread_wait_us(void);
+uint64_t gs_thread_copy_us(void);
+
+#endif

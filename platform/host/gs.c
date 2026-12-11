@@ -1,5 +1,6 @@
 /* Software GS: see gs.h. Register and field layouts are the GS's (GS User's Manual); memory
  * layouts are the GS local-memory swizzles (page / block / column tables below). */
+#define WD_RENDER
 #include "watchdog.h"
 #include "gs.h"
 #include "gs_hw.h"
@@ -655,8 +656,26 @@ static void pend_need(unsigned p)
     trx = saved;
 }
 
+/* Deferred uploads from the render queue (gs_thread.c) keep pointing into it: gs_thread releases
+ * queue space only after gs_flush_pending_range has written out what it still holds. */
+int (*gs_defer_src_ok)(const void *p, size_t bytes);
+
+void gs_flush_pending_range(const void *lo, const void *hi)
+{
+    if (!npend)
+        return;
+    for (unsigned p = 0; p < 512; p++)
+        if (pend[p]) {
+            const struct prec *r = &prec[pend[p] - 1];
+            if ((const void *)r->src >= lo && (const void *)r->src < hi)
+                pend_need(p);
+        }
+}
+
 static int in_ram(const uint32_t *q, uint32_t words)
 {
+    if (gs_defer_src_ok && gs_defer_src_ok(q, (size_t)words * 4))
+        return 1;
     const uint8_t *ram = dotr_ptr(0, 1), *b = (const uint8_t *)q;
     static int ok = -1;
     if (ok < 0) /* RAM must be one block for the check below */
@@ -1836,6 +1855,9 @@ static void send(int vif1, const uint32_t *q, uint32_t qwc)
         }
     }
 }
+
+void gs_send(int vif1, const uint32_t *q, uint32_t qwc) { send(vif1, q, qwc); }
+void gs_vif_word(uint32_t w) { vif_word(w); }
 
 void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc)
 {

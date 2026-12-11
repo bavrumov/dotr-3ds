@@ -12,6 +12,13 @@
 void gs_init(void);
 /* qwc quadwords at addr to the channel at chan (0x10009000 VIF1, 0x1000a000 GIF); qwc 0: chain. */
 void gs_dma(uint32_t chan, uint32_t addr, uint32_t qwc);
+/* What gs_dma does with one packet (VIF1 or GIF) and with a tag's TTE words; the render queue
+ * (gs_thread.c) replays captured chains through these. */
+void gs_send(int vif1, const uint32_t *q, uint32_t qwc);
+void gs_vif_word(uint32_t w);
+#include <stddef.h>
+extern int (*gs_defer_src_ok)(const void *p, size_t bytes); /* also deferrable: sources it accepts */
+void gs_flush_pending_range(const void *lo, const void *hi); /* write out deferred uploads sourced there */
 
 /* The displayed frame buffer (DISPFB) as 0xAABBGGRR pixels, w x h (at most 640 x 512).
  * Returns 0 if no display is set yet. */

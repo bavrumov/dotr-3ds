@@ -5,6 +5,7 @@
  * calls through code addresses stored in the game's data), serves the disc from the ISO image,
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
+#include "gs_thread.h"
 #include "gs.h"
 #include "vu1.h"
 #include "vu1_hle.h"
@@ -188,10 +189,13 @@ static u32 pad_from_3ds(u32 k)
  * Kept whole when the VU1 interpreter or the check runs (they decode every frame) and with
  * DOTR_NO_MODEL_SKIP. */
 static int model_skip = 1;
+/* The game thread's draw flag for the frame being run. gs_draw is the graphics side's: the same
+ * without the render queue, and set from the queue's frame records with it (gs_thread.c). */
+static int main_draw = 1;
 u32 w2c_env_host_draw_wanted(struct w2c_env *env)
 {
     (void)env;
-    return gs_draw || !model_skip || gs_vu1 || !gs_vu1_hle || gs_vu1_check;
+    return main_draw || !model_skip || gs_vu1 || !gs_vu1_hle || gs_vu1_check;
 }
 
 u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
@@ -233,6 +237,7 @@ int gs_c3d_queue_kick(void);
 void gs_c3d_hang_dump(void (*save)(const char *path, const void *p, unsigned n));
 unsigned gs_c3d_wait_us(void);
 static double gpu_ms_sum, gpu_ms_max;
+
 #endif
 
 /* GS time per frame, split by whether the frame was rasterized. */
@@ -245,7 +250,12 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 {
     (void)env;
     u64 t0 = host_us();
-    gs_dma(chan, addr, qwc);
+    if (gs_thread_mode) {
+        gs_thread_dma(chan, addr, qwc);
+    } else {
+        WD(WD_GRAPHICS);
+        gs_dma(chan, addr, qwc);
+    }
     gs_us_frame += (u32)(host_us() - t0);
     WD("game");
 }
@@ -418,8 +428,21 @@ static int draw_next_frame(int fast)
  * perf line as "[prof]": share of the samples per section (waits for the GPU or vsync show as
  * the section that waits: barrier, C3D_FrameBegin, C3D_FrameEnd). */
 #define PROF_SLOTS 32
-static struct { const char *where; unsigned n; } prof[PROF_SLOTS];
-static volatile unsigned prof_total, prof_lost;
+static struct { const char *where; unsigned n; } prof[PROF_SLOTS], prof_r[PROF_SLOTS];
+static volatile unsigned prof_total, prof_lost, prof_total_r;
+static void prof_count(typeof(prof[0]) *tab, const char *w, volatile unsigned *total)
+{
+    unsigned k = 0;
+    while (k < PROF_SLOTS && tab[k].where && tab[k].where != w)
+        k++;
+    if (k == PROF_SLOTS) {
+        prof_lost++;
+        return;
+    }
+    tab[k].where = w;
+    tab[k].n++;
+    (*total)++;
+}
 static volatile int prof_quit;
 static Thread prof_thread;
 static void prof_main(void *arg)
@@ -428,41 +451,41 @@ static void prof_main(void *arg)
     while (!prof_quit) {
         svcSleepThread(1000 * 1000LL);
         const char *w = wd_where;
-        unsigned k = 0;
-        while (k < PROF_SLOTS && prof[k].where && prof[k].where != w)
-            k++;
-        if (k == PROF_SLOTS) {
-            prof_lost++;
-            continue;
-        }
-        prof[k].where = w;
-        prof[k].n++;
-        prof_total++;
+        if (w == wd_graphics) /* the game thread runs the graphics path itself: its own marks */
+            w = wd_where_r;
+        prof_count(prof, w, &prof_total);
+        if (gs_thread_mode == GS_THREAD_ON) /* the render thread on core 1 */
+            prof_count(prof_r, wd_where_r, &prof_total_r);
     }
 }
-static void prof_report(void)
+static void prof_report_tab(typeof(prof[0]) *tab, volatile unsigned *ptotal, const char *name)
 {
-    unsigned total = prof_total;
+    unsigned total = *ptotal;
     if (!total)
         return;
     char line[512];
-    int used = snprintf(line, sizeof line, "[prof] %u samples:", total);
+    int used = snprintf(line, sizeof line, "[prof] %s%u samples:", name, total);
     unsigned done[PROF_SLOTS] = {0};
     for (int r = 0; r < 12; r++) { /* the largest first */
         int best = -1;
-        for (int k = 0; k < PROF_SLOTS && prof[k].where; k++)
-            if (!done[k] && prof[k].n && (best < 0 || prof[k].n > prof[best].n))
+        for (int k = 0; k < PROF_SLOTS && tab[k].where; k++)
+            if (!done[k] && tab[k].n && (best < 0 || tab[k].n > tab[best].n))
                 best = k;
         if (best < 0 || used > (int)sizeof line - 48)
             break;
         done[best] = 1;
-        used += snprintf(line + used, sizeof line - (size_t)used, " %s %.1f%%", prof[best].where,
-                         100.0 * prof[best].n / total);
+        used += snprintf(line + used, sizeof line - (size_t)used, " %s %.1f%%", tab[best].where,
+                         100.0 * tab[best].n / total);
     }
     printf("%s\n", line);
     for (int k = 0; k < PROF_SLOTS; k++)
-        prof[k].n = 0;
-    prof_total = 0;
+        tab[k].n = 0;
+    *ptotal = 0;
+}
+static void prof_report(void)
+{
+    prof_report_tab(prof, &prof_total, gs_thread_mode == GS_THREAD_ON ? "game thread, " : "");
+    prof_report_tab(prof_r, &prof_total_r, "render thread (core 1), ");
 }
 static void prof_start(void) { prof_thread = threadCreate(prof_main, NULL, 8 * 1024, 0x18, -2, false); }
 static void prof_stop(void)
@@ -494,6 +517,23 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
         return;
     double n = perf.n;
     u32 dec = gs_hw_stats.decode_us + gs_hw_stats.hash_us;
+    if (gs_thread_mode == GS_THREAD_ON) { /* two threads: the game's frame, and the renderer's busy time */
+        static u64 copy_before, waitq_before, busy_before;
+        u64 copy = gs_thread_copy_us(), waitq = gs_thread_wait_us(), busy = gs_thread_busy_us;
+        printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game thread: game %.1f, queue copy %.1f, waiting for "
+               "renderer %.1f, disc %.1f; render thread busy %.1f (tex %.1f, gpu/vsync wait %.1f); gpu %.1f\n",
+               perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
+               (double)(perf.total - perf.gs - perf.disc) / 1e3 / n, (copy - copy_before) / 1e3 / n,
+               (waitq - waitq_before) / 1e3 / n, perf.disc / 1e3 / n, (busy - busy_before) / 1e3 / n,
+               (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.gpu / n);
+        copy_before = copy;
+        waitq_before = waitq;
+        busy_before = busy;
+        dec_before = dec;
+        memset(&perf, 0, sizeof perf);
+        prof_report();
+        return;
+    }
     printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, "
            "disc %.1f; gpu %.1f\n",
            perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
@@ -506,18 +546,47 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
 #endif
 
 /* ---- imports: env ---- */
+/* The render queue's callbacks (gs_thread.c), on the render thread. */
+static volatile float render_gpu_ms; /* the GPU time of the frame it last finished */
+static void render_frame_end(void)
+{
+    float g = 0;
+    if (gs_draw) {
+        gs_hw_frame();
+#ifdef __3DS__
+        g = gs_c3d_gpu_ms();
+        gpu_ms_sum += g;
+        if (g > gpu_ms_max)
+            gpu_ms_max = g;
+#endif
+    }
+    render_gpu_ms = g;
+    gs_stats_reset();
+}
+static void render_set_draw(int draw, int trace)
+{
+    gs_draw = draw;
+    gs_trace = trace;
+}
+
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
     u64 now = host_us();
     int f = (int)frame;
     WD("host_frame");
+    if (gs_thread_mode) { /* the renderer finishes the frame; this may wait for the one before */
+        u64 t0 = host_us();
+        gs_thread_frame();
+        gs_us_frame += (u32)(host_us() - t0);
+    }
     if (gpu_on) {
 #ifdef __3DS__
-        float g = 0;
+        float g = gs_thread_mode ? render_gpu_ms : 0;
 #endif
-        if (gs_draw) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
+        if (gs_draw && !gs_thread_mode) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
             u64 t0 = host_us();
+            WD(WD_GRAPHICS);
             gs_hw_frame();
             gs_us_frame += (u32)(host_us() - t0);
 #ifdef __3DS__
@@ -530,14 +599,16 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 #ifdef __3DS__
         static u64 perf_prev;
         if (f >= 0 && perf_prev) /* wall time from the last frame mark: game, GS and waits */
-            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, gs_draw);
+            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, main_draw);
         perf_prev = now;
 #endif
     }
-    if (f >= 0 && dump_wanted(f))
+    if (f >= 0 && dump_wanted(f)) {
+        gs_thread_drain();
         dump_frame(f);
+    }
     if (f >= 0) {
-        if (gs_draw) {
+        if (main_draw) {
             gs_us_draw += gs_us_frame;
             gs_frames_draw++;
             if (gs_us_frame > gs_us_draw_max)
@@ -548,8 +619,11 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         }
     }
     gs_us_frame = 0;
-    gs_stats_reset();
-    gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
+    int next_trace = trace_frame >= 0 && f + 1 == trace_frame;
+    if (!gs_thread_mode) {
+        gs_stats_reset();
+        gs_trace = next_trace;
+    }
 #ifndef __3DS__
     { /* debug: DOTR_GIF_LOG=prefix with DOTR_GIF_LOG_FRAME=N writes prefix.p1/.p2/.p3 for frame N */
         static int log_frame = -2;
@@ -603,7 +677,7 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     io_us = io_bytes = 0;
     cur_frame = f + 1;
     if (no_draw)
-        gs_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
+        main_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
     if (peek_addr && f % 1000 == 0)
         printf("[peek] frame %d: 0x%08x = 0x%02x\n", f, (unsigned)peek_addr, *(uint8_t *)dotr_ptr(peek_addr, 1));
 #ifdef __3DS__
@@ -624,7 +698,7 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     if (fast) /* the fast-forward combination is not passed to the game */
         keys &= ~(u32)(KEY_SELECT | KEY_R);
     if (gpu_on)
-        gs_draw = draw_next_frame(fast);
+        main_draw = draw_next_frame(fast);
     pad_3ds = pad_from_3ds(keys);
     int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
 #else
@@ -637,6 +711,10 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
                (unsigned)((envGetHeapSize() - mi.uordblks) / 1024), (unsigned)(envGetHeapSize() / 1024));
     }
 #endif
+    if (gs_thread_mode)
+        gs_thread_set_draw(main_draw, next_trace);
+    else
+        gs_draw = main_draw;
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
     WD("game");
     return (u32)stop;
@@ -968,7 +1046,7 @@ static int run(int argc, char **argv)
         else if (!strcmp(a, "--gpu-sim")) gpu_on = 1;
         else if (!strcmp(a, "--mc") && v) dotr_mc_dir = argv[++i]; /* memory card directory */
         else if (!strcmp(a, "--peek") && v) peek_addr = (uint32_t)strtoul(argv[++i], NULL, 0); /* debug */
-        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0; /* logic and GS state only, except dumped frames */
+        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0, main_draw = 0; /* logic and GS state only, except dumped frames */
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
@@ -1016,6 +1094,19 @@ static int run(int argc, char **argv)
     if (gpu_on)
         gs_hw_init(gs_sim_backend());
 #endif
+    { /* DOTR_GS_THREAD: 0 graphics on the game thread, 1 through the queue on it (a check), 2 on a
+       * second thread (3DS: core 1). Default: 2 on the 3DS, 0 on the Mac. */
+#ifdef __3DS__
+        int mode = GS_THREAD_ON;
+#else
+        int mode = GS_THREAD_OFF;
+#endif
+        if (getenv("DOTR_GS_THREAD"))
+            mode = atoi(getenv("DOTR_GS_THREAD"));
+        if (mode && gpu_on && gs_thread_start(mode, 4u << 20, render_frame_end, render_set_draw, NULL) &&
+            gs_thread_mode == GS_THREAD_ON)
+            gs_poll_hook = NULL; /* the buttons belong to the game thread */
+    }
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
@@ -1032,6 +1123,7 @@ static int run(int argc, char **argv)
     int result = boot ? run_boot((u32)frames, (u32)verbose)
                       : run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
                                  (u32)verbose);
+    gs_thread_stop();
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
     gs_report();
@@ -1043,6 +1135,9 @@ static int run(int argc, char **argv)
 }
 
 const char *volatile wd_where; /* see watchdog.h */
+const char *volatile wd_where_r;
+volatile unsigned wd_tick_r;
+const char wd_graphics[] = "(graphics)";
 volatile unsigned wd_tick;
 
 #ifdef __3DS__
@@ -1128,12 +1223,12 @@ static void wd_save(const char *path, const void *p, unsigned n)
 static void wd_main(void *arg)
 {
     (void)arg;
-    unsigned seen = wd_tick, kicks = 0;
+    unsigned seen = wd_tick + wd_tick_r, kicks = 0;
     int still = 0;
     static char msg[1200];
     while (!wd_quit) {
         svcSleepThread(500 * 1000 * 1000LL);
-        unsigned t = wd_tick;
+        unsigned t = wd_tick + wd_tick_r;
         if (t != seen) {
             if (still >= 2)
                 wd_say("[watchdog] running again\n");
@@ -1145,8 +1240,8 @@ static void wd_main(void *arg)
             unsigned num, cur, last;
             gs_c3d_queue_state(&num, &cur, &last);
             int n = snprintf(msg, sizeof msg,
-                             "[watchdog] stuck %d s at \"%s\", frame %d; GPU queue: %u queued, %u sent, %u done:",
-                             still / 2, wd_where ? wd_where : "?", cur_frame, num, cur, last);
+                             "[watchdog] stuck %d s at \"%s\" / render \"%s\", frame %d; GPU queue: %u queued, %u sent, %u done:",
+                             still / 2, wd_where ? wd_where : "?", wd_where_r ? wd_where_r : "?", cur_frame, num, cur, last);
             gs_c3d_queue_dump(msg + n, sizeof msg - n - 2);
             strcat(msg, "\n");
             wd_say(msg);

@@ -15,6 +15,7 @@
 #include "gs_hw.h"
 #include "vu1.h"
 #include "vu1_hle.h"
+#define WD_RENDER
 #include "watchdog.h"
 
 #include <stdio.h>
