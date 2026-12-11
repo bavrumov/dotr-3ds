@@ -527,6 +527,13 @@ static int map_state(const struct ctx *cx, uint64_t attr, struct gpu_state *st)
     }
     if (!st->cwrite && !st->zwrite)
         return 0;
+    /* A 16-bit target keeps one bit of alpha, which the game's paste reads as cut-out (TA0 = 0).
+     * Drawn smaller than on the GS, a sprite's filtered edge texels are partly transparent: they
+     * pass the game's A > 0 test and would write their low alpha over the opaque card beneath,
+     * leaving holes (the hand cards' stars and ATK/DEF digits). Coverage instead: As + Ad (1 - As),
+     * the same as the GS where As is 0 or 1. */
+    if (map_rt && st->blend && (fpsm == PSMCT16 || fpsm == PSMCT16S))
+        st->aover = 1;
     if (map_rt) {
         gs_hw_stats.rt_draws++;
         rts[map_rt - 1].psm = bits(cx->frame, 24, 6);
@@ -834,18 +841,46 @@ static int mesh_planes(const struct gpu_mesh_unif *u, const float *near, float p
 static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, float pl[][4], int npl,
                      struct gpu_mesh_vertex *o, int room)
 {
+    /* per vertex: bit p set when outside plane p, bit 7 when not finite. A triangle inside every
+     * plane is copied as it is, one outside a common plane dropped (what the cut below gives
+     * them); only those crossing a plane are cut. */
+    uint8_t oc[1024];
+    if (n > 1024)
+        n = 1024;
+    for (int i = 0; i < n; i++) {
+        unsigned c = finite4(v[i].p) ? 0 : 0x80;
+        for (int plane = 0; plane < npl; plane++)
+            if (!(dot4(pl[plane], v[i].p) - (plane == 0 ? 1e-6f : 0.0f) >= 0))
+                c |= 1u << plane;
+        oc[i] = (uint8_t)c;
+    }
     int out = 0;
     for (int i = 0; i + 2 < n; i += kind == 3 ? 3 : 1) {
-        const struct gpu_mesh_vertex *t[3] = {kind == 5 ? &v[0] : &v[i], &v[i + 1], &v[i + 2]};
-        struct gpu_mesh_vertex pa[12], pb[12], *src = pa, *dst = pb;
-        int np = 3;
-        if (!finite4(t[0]->p) || !finite4(t[1]->p) || !finite4(t[2]->p)) {
+        int i0 = kind == 5 ? 0 : i;
+        const struct gpu_mesh_vertex *t[3] = {&v[i0], &v[i + 1], &v[i + 2]};
+        unsigned c0 = oc[i0], c1 = oc[i + 1], c2 = oc[i + 2];
+        if ((c0 | c1 | c2) & 0x80) {
             gs_hw_stats.mesh_bad++;
             continue;
         }
+        if (c0 & c1 & c2)
+            continue;
+        if (!(c0 | c1 | c2)) {
+            if (out + 3 <= room) {
+                o[out++] = *t[0];
+                o[out++] = *t[1];
+                o[out++] = *t[2];
+            } else
+                gs_hw_mesh_clipped++;
+            continue;
+        }
+        struct gpu_mesh_vertex pa[12], pb[12], *src = pa, *dst = pb;
+        int np = 3;
         for (int k = 0; k < 3; k++)
             pa[k] = *t[k];
         for (int plane = 0; plane < npl && np; plane++) {
+            if (!((c0 | c1 | c2) >> plane & 1)) /* no corner outside it: no cut */
+                continue;
             const float *row = pl[plane];
             int nd = 0;
             for (int k = 0; k < np; k++) {
@@ -948,6 +983,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     }
     if (st.zwrite) /* its Z is not known here */
         zmax_written = 0xffffffffu;
+    WD("mesh setup");
 
     /* rows of the batch's matrix: GS window x, y (pixels, offset included), Z, and w */
     float row[4][4];
@@ -983,6 +1019,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         gs_hw_stats.dropped++;
         return;
     }
+    WD("mesh verts");
     struct gpu_mesh_vertex *o = &mvb[mvn + 2]; /* room for the joining vertices */
     int inside = 1, count = m->n, prim = kind == 3 ? GPU_PRIM_TRIANGLES : kind == 4 ? GPU_PRIM_STRIP : GPU_PRIM_FAN;
     float pl[MESH_PLANES][4];
@@ -1046,6 +1083,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
                 inside = 0;
         }
     }
+    WD("mesh clip");
     if (!inside) { /* cut at the planes, behind the batch's own vertices */
         int room = mcap - mvn - 2 - m->n;
         count = mesh_clip(o, m->n, kind, pl, npl, o + m->n, room);
@@ -1054,6 +1092,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         if (!count)
             return;
     }
+    WD("mesh copy");
     if (vn > batch_first) { /* what is batched draws first */
         be->draw(&cur, batch_first, vn - batch_first);
         gs_hw_stats.batches++;

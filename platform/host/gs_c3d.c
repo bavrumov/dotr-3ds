@@ -192,7 +192,8 @@ static void apply_state(const struct gpu_state *st)
         C3D_TexBind(0, &t->tex);
     }
     if (st->blend) {
-        C3D_AlphaBlend(eqs[st->eq], GPU_BLEND_ADD, factors[st->src], factors[st->dst], GPU_ONE, GPU_ZERO);
+        C3D_AlphaBlend(eqs[st->eq], GPU_BLEND_ADD, factors[st->src], factors[st->dst], GPU_ONE,
+                       st->aover ? GPU_ONE_MINUS_SRC_ALPHA : GPU_ZERO);
         C3D_BlendingColor(st->const_alpha * 0x01010101u);
     } else {
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);

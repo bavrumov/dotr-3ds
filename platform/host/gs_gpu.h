@@ -34,7 +34,9 @@ struct gpu_state {
     uint8_t comb, mag_linear, wrap_s, wrap_t; /* wrap: 0 clamp, 1 repeat */
     uint8_t blend, eq, src, dst;
     uint8_t const_alpha, afunc, aref, zfunc; /* afunc GPU_T_ALWAYS: no alpha test */
-    uint8_t zwrite, cwrite, pad[2]; /* cwrite: colour channels written, 1 R 2 G 4 B 8 A (the PICA's mask) */
+    uint8_t zwrite, cwrite; /* cwrite: colour channels written, 1 R 2 G 4 B 8 A (the PICA's mask) */
+    uint8_t aover; /* blending writes alpha As + Ad (1 - As) rather than As (see gs_hw.c's map_state) */
+    uint8_t pad;
 };
 
 /* 3D meshes (VU1 batches decoded by vu1_hle.c): object-space vertices that the GPU's vertex

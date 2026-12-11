@@ -227,6 +227,8 @@ static void triangle(const struct gpu_state *st, const struct gpu_vertex *v)
                     float a = out[k] * fs, b = dc[k] * fd;
                     out[k] = clamp01(st->eq == GPU_EQ_ADD ? a + b : st->eq == GPU_EQ_SUB ? a - b : b - a);
                 }
+                if (st->aover)
+                    out[3] = clamp01(out[3] + dc[3] * (1 - out[3]));
             }
             uint32_t o = 0;
             for (int k = 0; k < 4; k++)
