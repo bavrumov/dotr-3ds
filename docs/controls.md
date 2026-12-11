@@ -15,6 +15,7 @@ Also shown on the 3DS bottom screen. The mapping lives in `pad_from_3ds` in `pla
 | SELECT | SELECT | |
 | L + R + START | — | Quit |
 | Hold L at launch | — | Run the AI-vs-AI test duel instead of the game |
+| Hold Y at launch | — | Graphics on the game's core (no render queue, no added frame of latency): for comparing speed and feel with the default two-core mode |
 
 On macOS, `dotr-headless --boot --input "F:MASK[/HOLD],..."` scripts pad 0. MASK is hex, active
 high: 0x0800 START, 0x0100 SELECT, 0x1000 up, 0x2000 right, 0x4000 down, 0x8000 left, 0x0040 cross,

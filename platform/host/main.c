@@ -1300,7 +1300,7 @@ int main(int argc, char **argv)
     printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
            "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
-           "hold at launch: L=AI duel, R=GPU bench\n"
+           "hold at launch: L duel R bench Y 1-core\n"
            "----------------------------------------");
     bottom = header;
     consoleSetWindow(&bottom, 0, 6, 40, 24);
@@ -1348,6 +1348,10 @@ int main(int argc, char **argv)
         return 0;
     }
     int duel_test = (hidKeysHeld() & KEY_L) != 0;
+    if (hidKeysHeld() & KEY_Y) { /* compare: graphics on the game's core, as before the render queue */
+        setenv("DOTR_GS_THREAD", "0", 1);
+        printf("[host] Y held: graphics on one core (no render queue)\n");
+    }
     char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
                          (char *)"0", NULL};
     printf("[host] %s\n", duel_test ? "L held: AI-vs-AI test duel"
