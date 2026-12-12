@@ -3,3 +3,4 @@
 # Each entry must be the only function in its source file (tools/decomp_sources.py checks).
 RhModel_Draw
 RhGeom_CreateCameraMatrix2
+Main_Draw

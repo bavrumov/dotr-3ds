@@ -37,6 +37,8 @@ DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);
 DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
 /* The game's frame speed for the next frame (SzGame_SetFrameSpeed: vertical syncs a frame takes;
  * model animation, camera moves and their sound cues advance by it), given the top mode. */
+/* Profiler mark: the game thread's time from here on counts as part id (main.c mark_names). */
+DOTR_IMPORT(host_mark) void host_mark(int id);
 DOTR_IMPORT(host_frame_speed) int host_frame_speed(int top);
 /* Non-zero when the frame being built will be drawn. The host draws only some frames when the
  * console is slow; on the others the game may leave out work that only feeds drawing. */

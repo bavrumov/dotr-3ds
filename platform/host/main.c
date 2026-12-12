@@ -192,6 +192,20 @@ static int model_skip = 1;
 /* The game thread's draw flag for the frame being run. gs_draw is the graphics side's: the same
  * without the render queue, and set from the queue's frame records with it (gs_thread.c). */
 static int main_draw = 1;
+/* host_mark: the game thread's profiler label (the driver's frame parts, Main_Draw's parts). */
+static const char *const mark_names[24] = {
+    "g load model", "g pad+sound", "g file", "g mode act", "g view req", "g unit req", "g draw setup",
+    "g flip", "g vsync+pad", "g between", "g view pipe", "g battle stage", "g duel stage", "g zsort",
+    "g mode draw", "g text", "g stage after", "g motion blur", "g draw units", "g effects", "g cards",
+    "g mode draw after", "g fades", "g mode draw last"};
+const char *game_label = "game";
+void w2c_env_host_mark(struct w2c_env *env, u32 id)
+{
+    (void)env;
+    game_label = id < 24 ? mark_names[id] : "game";
+    WD(game_label);
+}
+
 /* host_frame_speed: 1 everywhere; DOTR_FRAME_SPEED=n (macOS) gives n in duels and the campaign. */
 int frame_speed_cfg = 1;
 u32 w2c_env_host_frame_speed(struct w2c_env *env, u32 top)
@@ -273,7 +287,7 @@ void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
         gs_dma(chan, addr, qwc);
     }
     gs_us_frame += (u32)(host_us() - t0);
-    WD("game");
+    WD(game_label);
 }
 
 static void gs_report(void)
@@ -457,7 +471,7 @@ static int draw_next_frame(int fast)
  * millisecond and counts the progress mark (WD) the main thread last passed. Reported with the
  * perf line as "[prof]": share of the samples per section (waits for the GPU or vsync show as
  * the section that waits: barrier, C3D_FrameBegin, C3D_FrameEnd). */
-#define PROF_SLOTS 32
+#define PROF_SLOTS 48
 static struct { const char *where; unsigned n; } prof[PROF_SLOTS], prof_r[PROF_SLOTS];
 static volatile unsigned prof_total, prof_lost, prof_total_r;
 static void prof_count(typeof(prof[0]) *tab, const char *w, volatile unsigned *total)
@@ -496,7 +510,7 @@ static void prof_report_tab(typeof(prof[0]) *tab, volatile unsigned *ptotal, con
     char line[768];
     int used = snprintf(line, sizeof line, "[prof] %s%u samples:", name, total);
     unsigned done[PROF_SLOTS] = {0};
-    for (int r = 0; r < 16; r++) { /* the largest first */
+    for (int r = 0; r < 24; r++) { /* the largest first */
         int best = -1;
         for (int k = 0; k < PROF_SLOTS && tab[k].where; k++)
             if (!done[k] && tab[k].n && (best < 0 || tab[k].n > tab[best].n))
@@ -835,7 +849,7 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
             gs_frame_draw();
     }
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
-    WD("game");
+    WD(game_label);
     return (u32)stop;
 }
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
@@ -885,7 +899,7 @@ u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst,
     WD("disc");
     u32 n = (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
     dotr_mark(dst, length);
-    WD("game");
+    WD(game_label);
     io_us += (u32)(host_us() - t0);
     io_bytes += n;
     return n;
@@ -1141,7 +1155,7 @@ static int run_boot(u32 frames, u32 verbose)
 static struct { int boot, frames, verbose, duel, ai0, ai1, deck0, deck1; } game_args;
 static int run_game(void) /* the game's thread when graphics have their own (gs_thread_run_game) */
 {
-    WD("game");
+    WD(game_label);
     return game_args.boot ? run_boot((u32)game_args.frames, (u32)game_args.verbose)
                           : run_duel((u32)game_args.duel, (u32)game_args.ai0, (u32)game_args.ai1,
                                      (u32)game_args.deck0, (u32)game_args.deck1, (u32)game_args.frames,

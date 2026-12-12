@@ -79,21 +79,31 @@ static const char *phase_name(int p)
 
 static void frame(void)
 {
+    host_mark(0);
     if (SzGame_GetMode(1) == 1)
         lMain_LoadModel();
+    host_mark(1);
     SzPad_Status();
     SzSound_VSync();
+    host_mark(2);
     SzFile_DoRequest();
+    host_mark(3);
     SzGame_ModeAct();
+    host_mark(4);
     SzView_DoRequest(-1, -1);
+    host_mark(5);
     SzDuel_DoUnitRequest();
+    host_mark(6);
     Main_Draw(); /* the whole frame's drawing: view, stage, models (VU1), effects, cards, 2D, fades */
+    host_mark(7);
     RhBase_FlipBuffer();
     SzGame_SetFrameSpeed(host_frame_speed(SzGame_GetMode(1)));
     dotr_platform_frame();
+    host_mark(8);
     Main_VSync();
     SzGame_AddFrameCount();
     SzPad_Act();
+    host_mark(9);
 }
 
 /* main()'s start-up: memory manager, environment, Main_Init. Returns 0 if Main_Init failed. */
