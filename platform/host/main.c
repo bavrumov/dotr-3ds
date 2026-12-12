@@ -371,6 +371,22 @@ static void gs_report(void)
             printf("[gpu] skinned (bone-animated) batches %llu, vertices %llu (%.0f a frame), bones per vertex %.2f\n",
                    vu1_hle_skin_batches, vu1_hle_skin_verts, (double)vu1_hle_skin_verts / n,
                    vu1_hle_skin_verts ? (double)vu1_hle_skin_bones / (double)vu1_hle_skin_verts : 0.0);
+            extern unsigned long long vu1_hle_skin_ticks, vu1_hle_skin_loads, gs_hw_mesh_ticks;
+#ifdef __3DS__
+            const double tick_ns = 1e9 / SYSCLOCK_ARM11, cyc = 1.0; /* a tick is a CPU cycle */
+#else
+            const double tick_ns = 1.0, cyc = 0.268; /* ns; as 268 MHz cycles */
+#endif
+            printf("[time] skinning %.0f ms, %.0f %s a bone, %.2f matrix loads a bone; mesh path %.0f ms, %.0f %s a batch, "
+                   "%.0f a vertex\n",
+                   vu1_hle_skin_ticks * tick_ns / 1e6,
+                   vu1_hle_skin_bones ? vu1_hle_skin_ticks * cyc / (double)vu1_hle_skin_bones : 0.0,
+                   tick_ns == 1.0 ? "268MHz-cycles(ns based)" : "cycles",
+                   vu1_hle_skin_bones ? (double)vu1_hle_skin_loads / (double)vu1_hle_skin_bones : 0.0,
+                   gs_hw_mesh_ticks * tick_ns / 1e6,
+                   vu1_hle_batches ? gs_hw_mesh_ticks * cyc / (double)vu1_hle_batches : 0.0,
+                   tick_ns == 1.0 ? "268MHz-cycles(ns based)" : "cycles",
+                   h->mesh_verts ? gs_hw_mesh_ticks * cyc / (double)h->mesh_verts : 0.0);
         }
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",

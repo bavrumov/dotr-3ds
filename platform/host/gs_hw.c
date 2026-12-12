@@ -36,6 +36,17 @@ static uint64_t now_us(void)
 #endif
 
 struct gs_hw_stats gs_hw_stats;
+unsigned long long gs_hw_mesh_ticks; /* in hw_mesh (3DS: CPU ticks; elsewhere ns) */
+#ifdef __3DS__
+static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
+#else
+static inline unsigned long long ticks(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+#endif
 
 static inline uint32_t bits(uint64_t v, int lo, int n) { return (uint32_t)((v >> lo) & ((1ull << n) - 1)); }
 static inline uint8_t dbl(uint32_t a) { return (uint8_t)(a >= 128 ? 255 : a * 2); }
@@ -1076,7 +1087,14 @@ static int mesh_state(const struct vu1_mesh *m, const struct ctx *cx, uint64_t a
 
 /* A VU1 batch (vu1_hle.c): the GS state its GIF tag draws with, the texture window its
  * coordinates span, and the shader constants that take its vertices to the top screen. */
+static void hw_mesh_body(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
+{
+    unsigned long long t0 = ticks();
+    hw_mesh_body(m, cx, attr);
+    gs_hw_mesh_ticks += ticks() - t0;
+}
+static void hw_mesh_body(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
 {
     int kind = bits(attr, 0, 3);
     if (kind < 3 || kind > 5 || bits(attr, 8, 1) || !be->mesh_draw) { /* not a triangle kind, or UV */
@@ -1123,16 +1141,12 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     uint32_t state_id = 0; /* nonzero: the same state as every batch with this id (no compare needed) */
     float pl[MESH_PLANES][4];
     int npl;
-    float key[44];
-    memcpy(key, m->m, 64);
-    memcpy(key + 16, m->lc, 48);
-    memcpy(key + 28, m->a, 12);
-    memcpy(key + 31, m->b, 12);
-    memcpy(key + 34, m->amb, 12);
-    memcpy(key + 37, m->cmax, 12);
-    memcpy(key + 40, m->near, 16);
+    /* m, lc, a, b, amb and cmax lie together in struct vu1_mesh: compared in place, copied on a miss */
+    const size_t klen = (size_t)((const char *)(m->cmax + 3) - (const char *)m->m);
+    _Static_assert(sizeof(float) * 40 == 16 * 4 + 12 * 4 + 12 * 4, "key layout");
     if (hc.valid && hc.gen == gs_state_gen && hc.attr == attr && hc.alpha == m->alpha && hc.has_near == m->has_near &&
-        !memcmp(&hc.cx, cx, sizeof *cx) && !memcmp(hc.key, key, sizeof key)) {
+        !memcmp(hc.key, m->m, klen) && !memcmp(&hc.cx, cx, sizeof *cx) &&
+        (!m->has_near || !memcmp(hc.key + 40, m->near, 16))) {
         gs_hw_stats.mesh_state_reused++;
         if (!hc.ok)
             return;
@@ -1150,7 +1164,8 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
             hc.gen = gs_state_gen;
             hc.attr = attr;
             hc.cx = *cx;
-            memcpy(hc.key, key, sizeof key);
+            memcpy(hc.key, m->m, klen);
+            memcpy(hc.key + 40, m->near, 16);
             hc.alpha = m->alpha;
             hc.has_near = m->has_near;
             if (ok) {

@@ -12,6 +12,19 @@
 
 unsigned vu1_hle_batches, vu1_hle_verts, vu1_hle_unknown;
 unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
+unsigned long long vu1_hle_skin_ticks, vu1_hle_skin_loads; /* CPU ticks in skinned(), matrix block loads there */
+#ifdef __3DS__
+#include <3ds.h>
+static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
+#else
+#include <time.h>
+static inline unsigned long long ticks(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+#endif
 
 #define MAXV 1024
 static float vp[MAXV][4], vn[MAXV][4], vst[MAXV][2];
@@ -120,8 +133,13 @@ static void header(struct vu1_mesh *m, uint32_t a)
  * min(max(n, 0) * vf22 + vf21, vf23) and Q = 1 / sum.w. */
 static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
 {
+    unsigned long long t0 = ticks();
     const float *k22 = qf(61);
     uint32_t cached = 0x7fff; /* vi9 */
+    struct { uint32_t blk; float cols[4][4], lc[3][4]; } bc[8];
+    int nbc = 0;
+    const float (*cols)[4] = R.cols, (*lc)[4] = R.lc; /* the current block's (vf24..vf30) */
+    unsigned long long nb = 0;
     for (int i = 0; i < m->n; i++) {
         const int32_t *q0 = qi(a);
         vst[i][0] = (float)q0[0] * (1.0f / 4096.0f);
@@ -133,26 +151,47 @@ static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
             const int32_t *qb = qi(a), *qn = qi(a + 1), *qp = qi(a + 2);
             uint32_t blk = (uint32_t)qb[0] & 0xffff;
             if (blk != cached) {
-                load_block(blk, 0);
+                /* bones alternate between a few matrix blocks: keep each one's lit matrices
+                 * (VU memory does not change during the batch) */
+                int e = 0;
+                while (e < nbc && bc[e].blk != blk)
+                    e++;
+                if (e == nbc) {
+                    load_block(blk, 0);
+                    vu1_hle_skin_loads++;
+                    if (nbc == 8) /* full: reuse the last entry */
+                        e = nbc = 7;
+                    bc[e].blk = blk;
+                    memcpy(bc[e].cols, R.cols, sizeof R.cols);
+                    memcpy(bc[e].lc, R.lc, sizeof R.lc);
+                    nbc++;
+                }
+                cols = bc[e].cols;
+                lc = bc[e].lc;
                 cached = blk;
             }
             float w = (float)qb[1] * (1.0f / 4096.0f);
             float n[3] = {(float)qn[0], (float)qn[1], (float)qn[2]};
             float p[3] = {(float)qp[0], (float)qp[1], (float)qp[2]};
             for (int c = 0; c < 4; c++) {
-                float hp = ((R.cols[0][c] * p[0] + R.cols[1][c] * p[1]) + R.cols[2][c] * p[2]) + R.cols[3][c];
+                float hp = ((cols[0][c] * p[0] + cols[1][c] * p[1]) + cols[2][c] * p[2]) + cols[3][c];
                 ps[c] = hp * w + ps[c];
                 if (c < 3) {
-                    float hn = (R.lc[0][c] * n[0] + R.lc[1][c] * n[1]) + R.lc[2][c] * n[2];
+                    float hn = (lc[0][c] * n[0] + lc[1][c] * n[1]) + lc[2][c] * n[2];
                     ns[c] = hn * w + ns[c];
                 }
             }
             a += 3;
-            vu1_hle_skin_bones++;
+            nb++;
         } while (--bones > 0);
         memcpy(vp[i], ps, sizeof ps);
         memcpy(vn[i], ns, sizeof ns);
     }
+    if (cols != R.cols) { /* the registers keep the last block, as the program leaves them */
+        memcpy(R.cols, cols, sizeof R.cols);
+        memcpy(R.lc, lc, sizeof R.lc);
+    }
+    vu1_hle_skin_bones += nb;
     vu1_hle_skin_batches++;
     vu1_hle_skin_verts += (unsigned)m->n;
     identity(m->m, 4);
@@ -163,6 +202,7 @@ static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
     }
     m->frow[0] = m->frow[1] = m->frow[2] = 0.0f;
     m->frow[3] = 1.0f; /* fog from sum.w */
+    vu1_hle_skin_ticks += ticks() - t0;
     return a;
 }
 
