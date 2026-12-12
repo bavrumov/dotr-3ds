@@ -15,9 +15,11 @@ project(dotr_headless LANGUAGES C)
 # The upstream decomp is only read. Nothing from the disc is embedded: the executable loads the
 # game's ELF and reads the ISO at run time.
 
+# Your own paths may go in local.cmake (not tracked), e.g. set(DOTR_DECOMP /path/to/decomp CACHE PATH "").
+include(${CMAKE_SOURCE_DIR}/local.cmake OPTIONAL)
 set(DOTR_DECOMP "${CMAKE_SOURCE_DIR}/../dotr-decompilation" CACHE PATH
     "Upstream decomp checkout with `make prepare` done (out/ntsc-u/SLUS_205.15)")
-set(DOTR_ISO_DIR "${CMAKE_SOURCE_DIR}/../Yu-Gi-Oh Duelists of the Roses PS2" CACHE PATH
+set(DOTR_ISO_DIR "${CMAKE_SOURCE_DIR}/../disc" CACHE PATH
     "Directory holding the disc image (.iso); --iso overrides it at run time")
 
 # The wasm module's own stack (only locals whose address is taken live there). The module region
@@ -144,8 +146,8 @@ WASM_RT_SRC := ${DOTR_WASM_RT_SRC}
 ")
 
 add_executable(dotr-headless
-    platform/host/main.c platform/host/iso.c platform/host/segmem.c platform/host/gs.c
-    platform/host/gs_hw.c platform/host/gs_sim.c platform/host/memcard.c
+    platform/host/main.c platform/host/iso.c platform/host/sound.c platform/host/segmem.c platform/host/gs.c
+    platform/host/gs_hw.c platform/host/gs_thread.c platform/host/gs_sim.c platform/host/memcard.c platform/host/vu1.c platform/host/vu1_hle.c
     ${_w2c_c}
     ${DOTR_WASM_RT_SRC}/wasm-rt-impl.c)
 target_include_directories(dotr-headless PRIVATE ${_w2c_dir} ${DOTR_WASM_RT_INCLUDE} ${DOTR_WASM_RT_SRC}

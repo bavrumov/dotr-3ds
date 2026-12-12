@@ -22,7 +22,7 @@ struct region {
  * the memory map in CMakeLists.txt and the heap bounds in platform/wasm/libc.c. */
 static struct region regions[] = {
     {"PS2 RAM", 0x00000000u, 0x02000000u, NULL},
-    {"platform heap", 0x05000000u, 0x00800000u, NULL},
+    {"platform heap", 0x05000000u, 0x00200000u, NULL}, /* libc.c HEAP_END */
     {"module data and stack", 0x08000000u, DOTR_MODULE_SIZE, NULL},
     {"host placeholders", 0x0f000000u, 0x00060000u, NULL},
     {"EE registers", 0x10000000u, 0x00010000u, NULL},
@@ -34,6 +34,7 @@ static struct region regions[] = {
 static const uint32_t ram_mirrors[] = {0x20000000u, 0x30000000u};
 
 uintptr_t dotr_seg[256];
+uint8_t dotr_dirty[8192];
 static struct region *seg_region[256];
 
 static void fail(const char *what, uint32_t a)

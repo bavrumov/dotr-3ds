@@ -64,4 +64,21 @@ text = text.replace(anchor, """/* dotr: PS2 addresses go through the segment tab
 #define MEMCHECK_GENERAL(mem, a, t)
 
 """ + anchor, 1)
+# dotr: every store and bulk write flags its RAM page (segmem.h dotr_dirty)
+store_old = """    wasm_rt_memcpy(MEM_ADDR_MEMOP(mem, addr, sizeof(t1)), &wrapped,    \\
+                   sizeof(t1));                                        \\
+"""
+store_new = """    wasm_rt_memcpy(MEM_ADDR_MEMOP(mem, addr, sizeof(t1)), &wrapped,    \\
+                   sizeof(t1));                                        \\
+    DOTR_DIRTY(addr);                                                  \\
+"""
+if text.count(store_old) != 1:
+    sys.exit("patch_wasm2c.py: unexpected wasm2c output (DEFINE_STORE changed)")
+text = text.replace(store_old, store_new, 1)
+fill_old = "  memset(MEM_ADDR(mem, d, n), val, n);"
+copy_old = "  memmove(MEM_ADDR(dest, dest_addr, n), MEM_ADDR(src, src_addr, n), n);"
+if text.count(fill_old) != 1 or text.count(copy_old) != 1:
+    sys.exit("patch_wasm2c.py: unexpected wasm2c output (memory_fill/copy changed)")
+text = text.replace(fill_old, "  dotr_mark((uint32_t)d, (uint32_t)n);\n" + fill_old, 1)
+text = text.replace(copy_old, "  dotr_mark((uint32_t)dest_addr, (uint32_t)n);\n" + copy_old, 1)
 path.write_text(text)

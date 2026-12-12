@@ -5,9 +5,13 @@
  * calls through code addresses stored in the game's data), serves the disc from the ISO image,
  * and runs the headless duel driver (platform/wasm/driver.c). */
 #include "game.h"
+#include "gs_thread.h"
 #include "gs.h"
+#include "vu1.h"
+#include "vu1_hle.h"
 #include "gs_gpu.h"
 #include "iso.h"
+#include "sound.h"
 #include "memcard.h"
 #include "segmem.h"
 #include "watchdog.h"
@@ -182,6 +186,55 @@ static u32 pad_from_3ds(u32 k)
 }
 #endif
 
+/* host_draw_wanted: the game may skip building 3D models' packets on frames that are not drawn.
+ * Kept whole when the VU1 interpreter or the check runs (they decode every frame) and with
+ * DOTR_NO_MODEL_SKIP. */
+static int model_skip = 1;
+/* The game thread's draw flag for the frame being run. gs_draw is the graphics side's: the same
+ * without the render queue, and set from the queue's frame records with it (gs_thread.c). */
+static int main_draw = 1;
+/* host_mark: the game thread's profiler label (the driver's frame parts, Main_Draw's parts). */
+static const char *const mark_names[24] = {
+    "g load model", "g pad+sound", "g file", "g mode act", "g view req", "g unit req", "g draw setup",
+    "g flip", "g vsync+pad", "g between", "g view pipe", "g battle stage", "g duel stage", "g zsort",
+    "g mode draw", "g text", "g stage after", "g motion blur", "g draw units", "g effects", "g cards",
+    "g mode draw after", "g fades", "g mode draw last"};
+const char *game_label = "game";
+/* host_draw_skip: Main_Draw parts left out of undrawn frames, a mask of host_mark ids
+ * (DOTR_DRAW_SKIP=hex on macOS). */
+/* Default: the duel stage (12), its second pass (16), units (18) and cards (20). Tutorial, 59
+ * frames: the game's flow unchanged; cards and the second pass change no pixel; the stage and
+ * units only shift where an animation (a highlight's pulse, a leader's turn) is in its cycle.
+ * Leaving out the mode's own drawing (14, 21) breaks frames and the flow. */
+#define DRAW_SKIP_DEFAULT 0x151000u
+unsigned draw_skip_mask = DRAW_SKIP_DEFAULT;
+u32 w2c_env_host_draw_wanted(struct w2c_env *env);
+u32 w2c_env_host_draw_skip(struct w2c_env *env, u32 id)
+{
+    (void)env;
+    return id < 32 && (draw_skip_mask >> id & 1) && !w2c_env_host_draw_wanted(env);
+}
+void w2c_env_host_mark(struct w2c_env *env, u32 id)
+{
+    (void)env;
+    game_label = id < 24 ? mark_names[id] : "game";
+    WD(game_label);
+}
+
+/* host_frame_speed: 1 everywhere; DOTR_FRAME_SPEED=n (macOS) gives n in duels and the campaign. */
+int frame_speed_cfg = 1;
+u32 w2c_env_host_frame_speed(struct w2c_env *env, u32 top)
+{
+    (void)env;
+    return (top == 1 || top == 11) ? (u32)frame_speed_cfg : 1;
+}
+
+u32 w2c_env_host_draw_wanted(struct w2c_env *env)
+{
+    (void)env;
+    return main_draw || !model_skip || gs_vu1 || !gs_vu1_hle || gs_vu1_check;
+}
+
 u32 w2c_env_host_pad(struct w2c_env *env, u32 port)
 {
     (void)env;
@@ -218,26 +271,77 @@ void gs_c3d_screenshot(void);
 void gs_c3d_queue_state(unsigned *num, unsigned *cur, unsigned *last);
 void gs_c3d_queue_dump(char *buf, unsigned size);
 int gs_c3d_queue_kick(void);
+void gs_c3d_hang_dump(void (*save)(const char *path, const void *p, unsigned n));
 unsigned gs_c3d_wait_us(void);
 static double gpu_ms_sum, gpu_ms_max;
+
 #endif
 
 /* GS time per frame, split by whether the frame was rasterized. */
 static u32 gs_us_frame;
 static u64 gs_us_draw, gs_us_nodraw;
-static int gs_frames_draw, gs_frames_nodraw;
+int gs_frames_draw; static int gs_frames_nodraw;
 static u32 gs_us_draw_max;
+
+void w2c_env_host_gs_sync(struct w2c_env *env)
+{
+    (void)env;
+    u64 t0 = host_us();
+    gs_thread_sync();
+    gs_us_frame += (u32)(host_us() - t0);
+}
 
 void w2c_env_host_dma(struct w2c_env *env, u32 chan, u32 addr, u32 qwc)
 {
     (void)env;
     u64 t0 = host_us();
-    gs_dma(chan, addr, qwc);
+    if (gs_thread_mode) {
+        gs_thread_dma(chan, addr, qwc);
+    } else {
+        WD(WD_GRAPHICS);
+        gs_dma(chan, addr, qwc);
+    }
     gs_us_frame += (u32)(host_us() - t0);
+    WD(game_label);
 }
 
 static void gs_report(void)
 {
+    vu1_report();
+    printf("[gs] uploads: %llu transfers, %.1f MB; skipped as identical: %llu (%.1f MB); checksums reused "
+           "(source pages unwritten) %llu\n",
+           gs_upload_stats.transfers, (double)gs_upload_stats.words * 4 / 1048576.0, gs_upload_stats.skipped,
+           (double)gs_upload_stats.skipped_words * 4 / 1048576.0, gs_upload_unread);
+    {
+        extern unsigned long long gs_unpack_skipped;
+        printf("[gs] deferred uploads: %llu (%.1f MB); pages written out later %llu, lost %llu (source changed); "
+               "batch UNPACKs skipped on undrawn frames %llu\n",
+               gs_upload_stats.deferred, (double)gs_upload_stats.deferred_words * 4 / 1048576.0,
+               gs_upload_stats.written_out, gs_upload_stats.lost, gs_unpack_skipped);
+    }
+    if (gs_vu1_check)
+        vu1_hle_check_report();
+    {
+        extern unsigned gs_unpack_kinds[64][4];
+        static const char *fmt[16] = {"S-32", "S-16", "S-8", "?", "V2-32", "V2-16", "V2-8", "?",
+                                      "V3-32", "V3-16", "V3-8", "?", "V4-32", "V4-16", "V4-8", "V4-5"};
+        for (int k = 0; k < 16; k++)
+            for (int m = 0; m < 4; m++)
+                if (gs_unpack_kinds[k][m])
+                    printf("[vif] unpack %s%s%s: %u\n", fmt[k], m & 1 ? " masked" : "", m & 2 ? " unsigned" : "",
+                           gs_unpack_kinds[k][m]);
+    }
+#ifndef __3DS__
+    {
+        const char *dump = getenv("DOTR_VU1_DUMP"); /* debug: VU1 micro and data memory at exit */
+        FILE *f = dump ? fopen(dump, "wb") : NULL;
+        if (f) {
+            fwrite(vu1_micro, 1, VU1_MICRO_SIZE, f);
+            fwrite(vu1_mem, 1, VU1_MEM_SIZE, f);
+            fclose(f);
+        }
+    }
+#endif
     if (gs_frames_draw)
         printf("[gs] %d drawn frames: mean %.1f ms, max %.1f\n", gs_frames_draw,
                gs_us_draw / 1000.0 / gs_frames_draw, gs_us_draw_max / 1000.0);
@@ -247,16 +351,56 @@ static void gs_report(void)
     if (gpu_on) {
         const struct gs_hw_stats *h = &gs_hw_stats;
         int n = gs_frames_draw ? gs_frames_draw : 1;
-        printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u, fog %u, "
-               "mid-frame syncs %u\n",
+        printf("[gpu] %u batches, %u vertices (%.0f and %.0f a frame), dropped %u, off-screen %u "
+               "(%u reads of them skipped), fog %u, mid-frame syncs %u (buffers full %u)\n",
                h->batches, h->verts, (double)h->batches / n, (double)h->verts / n, h->dropped, h->offscreen,
-               h->fog, h->syncs);
+               h->rtt_skipped, h->fog, h->syncs, h->restarts);
+        printf("[gpu] meshes: %u draws, %u vertices (%.0f and %.0f a frame), %u not drawn; VU1 batches %u, "
+               "%u not decoded; %u triangles non-finite, %u clipped\n",
+               h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
+               vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
+        printf("[gpu] VU1 batches that reused the previous batch's state: %u\n", h->mesh_state_reused);
+        {
+            extern unsigned long long gs_wr_stat[2][4][2];
+            static const char *why[3] = {"partial/odd transfer", "not deferrable", "deferred page written out"};
+            for (int d = 0; d < 2; d++) for (int w = 0; w < 3; w++)
+                printf("[gs] upload writes %s frames, %s: %llu, %.1f MB\n", d ? "drawn" : "skipped", why[w], gs_wr_stat[d][w][0], gs_wr_stat[d][w][1] * 4 / 1048576.0);
+            extern unsigned long long gs_up_stat[2][2][2];
+            for (int d = 0; d < 2; d++) for (int t = 0; t < 2; t++)
+                printf("[vif] unpacks %s frames, %s: %llu, %.1f MB\n", d ? "drawn" : "skipped", t ? "double-buffered" : "fixed address", gs_up_stat[d][t][0], gs_up_stat[d][t][1] * 4 / 1048576.0);
+            extern unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
+            printf("[gpu] skinned (bone-animated) batches %llu, vertices %llu (%.0f a frame), bones per vertex %.2f\n",
+                   vu1_hle_skin_batches, vu1_hle_skin_verts, (double)vu1_hle_skin_verts / n,
+                   vu1_hle_skin_verts ? (double)vu1_hle_skin_bones / (double)vu1_hle_skin_verts : 0.0);
+#ifdef DOTR_TIME /* build with -DDOTR_TIME to measure skinning and the mesh path in cycles */
+            extern unsigned long long vu1_hle_skin_ticks, vu1_hle_skin_loads, gs_hw_mesh_ticks;
+#ifdef __3DS__
+            const double tick_ns = 1e9 / SYSCLOCK_ARM11, cyc = 1.0; /* a tick is a CPU cycle */
+#else
+            const double tick_ns = 1.0, cyc = 0.268; /* ns; as 268 MHz cycles */
+#endif
+            printf("[time] skinning %.0f ms, %.0f %s a bone, %.2f matrix loads a bone; mesh path %.0f ms, %.0f %s a batch, "
+                   "%.0f a vertex\n",
+                   vu1_hle_skin_ticks * tick_ns / 1e6,
+                   vu1_hle_skin_bones ? vu1_hle_skin_ticks * cyc / (double)vu1_hle_skin_bones : 0.0,
+                   tick_ns == 1.0 ? "268MHz-cycles(ns based)" : "cycles",
+                   vu1_hle_skin_bones ? (double)vu1_hle_skin_loads / (double)vu1_hle_skin_bones : 0.0,
+                   gs_hw_mesh_ticks * tick_ns / 1e6,
+                   vu1_hle_batches ? gs_hw_mesh_ticks * cyc / (double)vu1_hle_batches : 0.0,
+                   tick_ns == 1.0 ? "268MHz-cycles(ns based)" : "cycles",
+                   h->mesh_verts ? gs_hw_mesh_ticks * cyc / (double)h->mesh_verts : 0.0);
+#endif
+        }
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
                h->tex_evict, h->tex_fail, h->tex_live, h->tex_bytes / 1024, h->frame_tex_max / 1024);
+        printf("[gpu] texture decode split: tiling %.1f ms, cache flush %.1f ms (the rest reads texels)\n",
+               h->tile_us / 1000.0, h->flush_us / 1000.0);
 #ifdef __3DS__
         printf("[gpu] GPU drawing time: mean %.2f ms, max %.2f ms\n", gpu_ms_sum / n, gpu_ms_max);
+        extern unsigned gs_c3d_cmd_splits(void);
+        printf("[gpu] command buffer near full: %u splits\n", gs_c3d_cmd_splits());
 #endif
     }
 }
@@ -346,8 +490,10 @@ static int draw_next_frame(int fast)
     static int skipped;
     u64 t = host_us();
     clock += FRAME_BUDGET_US;
-    if (!clock || t > clock + 100000 || fast)
+    if (!clock || fast)
         clock = t;
+    else if (t > clock + 200000) /* a long stall (disc load, or a very slow frame): don't try to catch it up */
+        clock = t - 200000;
     int draw = fast ? skipped + 1 >= FAST_EVERY : t <= clock || skipped >= SKIP_MAX;
     skipped = draw ? 0 : skipped + 1;
     return draw;
@@ -355,13 +501,89 @@ static int draw_next_frame(int fast)
 #endif
 
 #ifdef __3DS__
+/* Sampling profiler: a thread above the main thread's priority, on the same core, wakes every
+ * millisecond and counts the progress mark (WD) the main thread last passed. Reported with the
+ * perf line as "[prof]": share of the samples per section (waits for the GPU or vsync show as
+ * the section that waits: barrier, C3D_FrameBegin, C3D_FrameEnd). */
+#define PROF_SLOTS 48
+static struct { const char *where; unsigned n; } prof[PROF_SLOTS], prof_r[PROF_SLOTS];
+static volatile unsigned prof_total, prof_lost, prof_total_r;
+static void prof_count(typeof(prof[0]) *tab, const char *w, volatile unsigned *total)
+{
+    unsigned k = 0;
+    while (k < PROF_SLOTS && tab[k].where && tab[k].where != w)
+        k++;
+    if (k == PROF_SLOTS) {
+        prof_lost++;
+        return;
+    }
+    tab[k].where = w;
+    tab[k].n++;
+    (*total)++;
+}
+static volatile int prof_quit;
+static Thread prof_thread;
+static void prof_main(void *arg)
+{
+    (void)arg;
+    while (!prof_quit) {
+        svcSleepThread(1000 * 1000LL);
+        const char *w = wd_where;
+        if (w == wd_graphics) /* the game thread runs the graphics path itself: its own marks */
+            w = wd_where_r;
+        prof_count(prof, w, &prof_total);
+        if (gs_thread_mode == GS_THREAD_ON) /* the render thread on core 1 */
+            prof_count(prof_r, wd_where_r, &prof_total_r);
+    }
+}
+static void prof_report_tab(typeof(prof[0]) *tab, volatile unsigned *ptotal, const char *name)
+{
+    unsigned total = *ptotal;
+    if (!total)
+        return;
+    char line[768];
+    int used = snprintf(line, sizeof line, "[prof] %s%u samples:", name, total);
+    unsigned done[PROF_SLOTS] = {0};
+    for (int r = 0; r < 24; r++) { /* the largest first */
+        int best = -1;
+        for (int k = 0; k < PROF_SLOTS && tab[k].where; k++)
+            if (!done[k] && tab[k].n && (best < 0 || tab[k].n > tab[best].n))
+                best = k;
+        if (best < 0 || used > (int)sizeof line - 48)
+            break;
+        done[best] = 1;
+        used += snprintf(line + used, sizeof line - (size_t)used, " %s %.1f%%", tab[best].where,
+                         100.0 * tab[best].n / total);
+    }
+    printf("%s\n", line);
+    for (int k = 0; k < PROF_SLOTS; k++)
+        tab[k].n = 0;
+    *ptotal = 0;
+}
+static void prof_report(void)
+{
+    prof_report_tab(prof, &prof_total, gs_thread_mode == GS_THREAD_ON ? "game thread, " : "");
+    prof_report_tab(prof_r, &prof_total_r, "render thread (core 1), ");
+}
+static void prof_start(void) { prof_thread = threadCreate(prof_main, NULL, 8 * 1024, 0x18, -2, false); }
+static void prof_stop(void)
+{
+    prof_quit = 1;
+    if (prof_thread) {
+        threadJoin(prof_thread, U64_MAX);
+        threadFree(prof_thread);
+    }
+}
+
 /* A timing line every PERF_EVERY frames, so a crash or a hard power-off still leaves numbers:
  * mean and worst frame, and where the mean went (game logic, GS translation on the CPU, of it
  * texture decoding, waiting for the GPU or vsync, disc), plus the GPU's own drawing time. */
 #define PERF_EVERY 600
 static struct { u64 total, gs, wait, disc; u32 worst; double gpu; int n, drawn; } perf;
+static void hud_frame(u32 total_us, int drawn);
 static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int drawn)
 {
+    hud_frame(total_us, drawn);
     perf.drawn += drawn;
     static u32 dec_before;
     perf.total += total_us;
@@ -375,6 +597,23 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
         return;
     double n = perf.n;
     u32 dec = gs_hw_stats.decode_us + gs_hw_stats.hash_us;
+    if (gs_thread_mode == GS_THREAD_ON) { /* two threads: the game's frame, and the renderer's busy time */
+        static u64 copy_before, waitq_before, busy_before;
+        u64 copy = gs_thread_copy_us(), waitq = gs_thread_wait_us(), busy = gs_thread_busy_us;
+        printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game thread: game %.1f, queue copy %.1f, waiting for "
+               "renderer %.1f, disc %.1f; render thread busy %.1f (tex %.1f, gpu/vsync wait %.1f); gpu %.1f\n",
+               perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
+               (double)(perf.total - perf.gs - perf.disc) / 1e3 / n, (copy - copy_before) / 1e3 / n,
+               (waitq - waitq_before) / 1e3 / n, perf.disc / 1e3 / n, (busy - busy_before) / 1e3 / n,
+               (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.gpu / n);
+        copy_before = copy;
+        waitq_before = waitq;
+        busy_before = busy;
+        dec_before = dec;
+        memset(&perf, 0, sizeof perf);
+        prof_report();
+        return;
+    }
     printf("[perf] %d fr, %d drawn: %.1f ms (max %.0f); game %.1f, gs %.1f (tex %.1f), wait %.1f, "
            "disc %.1f; gpu %.1f\n",
            perf.n, perf.drawn, perf.total / 1e3 / n, perf.worst / 1e3,
@@ -382,22 +621,127 @@ static void perf_frame(u32 total_us, u32 gs_us, u32 disc_us, float gpu_ms, int d
            (dec - dec_before) / 1e3 / n, perf.wait / 1e3 / n, perf.disc / 1e3 / n, perf.gpu / n);
     dec_before = dec;
     memset(&perf, 0, sizeof perf);
+    prof_report();
+}
+#endif
+
+#ifndef __3DS__
+/* DOTR_PROF=1 (Mac): the 3DS's sampling profiler, every 100 us, kept apart for drawn and skipped
+ * frames (the 3DS draws one frame in seven). Shares are of all samples, so drawn + skipped = 100%;
+ * the Mac is ~270x faster, but where the time goes is close to the 3DS's. */
+#include <pthread.h>
+#define MPROF_SLOTS 64
+static struct { const char *where; unsigned long long n; } mprof[2][MPROF_SLOTS];
+static unsigned long long mprof_total;
+static volatile int mprof_quit;
+static pthread_t mprof_thread;
+static int mprof_on;
+static void *mprof_main(void *arg)
+{
+    (void)arg;
+    while (!mprof_quit) {
+        usleep(100);
+        const char *w = wd_where;
+        if (w == wd_graphics)
+            w = wd_where_r;
+        if (!w)
+            continue;
+        int d = main_draw ? 1 : 0, k = 0;
+        while (k < MPROF_SLOTS && mprof[d][k].where && mprof[d][k].where != w)
+            k++;
+        if (k == MPROF_SLOTS)
+            continue;
+        mprof[d][k].where = w;
+        mprof[d][k].n++;
+        mprof_total++;
+    }
+    return NULL;
+}
+static void mac_prof_start(void)
+{
+    mprof_on = getenv("DOTR_PROF") != NULL;
+    if (mprof_on)
+        pthread_create(&mprof_thread, NULL, mprof_main, NULL);
+}
+static void mac_prof_stop(void)
+{
+    if (!mprof_on)
+        return;
+    mprof_quit = 1;
+    pthread_join(mprof_thread, NULL);
+    for (int d = 1; d >= 0; d--) {
+        unsigned long long sum = 0;
+        for (int k = 0; k < MPROF_SLOTS && mprof[d][k].where; k++)
+            sum += mprof[d][k].n;
+        printf("[prof] %s frames: %.1f%% of samples:", d ? "drawn" : "skipped", 100.0 * sum / (mprof_total ? mprof_total : 1));
+        int done[MPROF_SLOTS] = {0};
+        for (int r = 0; r < 24; r++) {
+            int best = -1;
+            for (int k = 0; k < MPROF_SLOTS && mprof[d][k].where; k++)
+                if (!done[k] && (best < 0 || mprof[d][k].n > mprof[d][best].n))
+                    best = k;
+            if (best < 0)
+                break;
+            done[best] = 1;
+            printf(" %s %.1f%%", mprof[d][best].where, 100.0 * mprof[d][best].n / mprof_total);
+        }
+        printf("\n");
+    }
 }
 #endif
 
 /* ---- imports: env ---- */
+/* The render queue's callbacks (gs_thread.c), on the render thread. */
+static volatile float render_gpu_ms; /* the GPU time of the frame it last finished */
+static void render_frame_end(void)
+{
+    float g = 0;
+    if (gs_draw) {
+        gs_hw_frame();
+#ifdef __3DS__
+        g = gs_c3d_gpu_ms();
+        gpu_ms_sum += g;
+        if (g > gpu_ms_max)
+            gpu_ms_max = g;
+#endif
+    }
+    render_gpu_ms = g;
+    gs_stats_reset();
+    gs_dirty_frame_end();
+}
+static void render_set_draw(int draw, int trace)
+{
+    gs_draw = draw;
+    if (draw)
+        gs_frame_draw();
+    gs_trace = trace;
+}
+
+u32 w2c_env_host_snd(struct w2c_env *env, u32 op, u32 a, u32 b, u32 c)
+{
+    (void)env;
+    return (u32)snd_cmd((int)op, (int)a, (int)b, (int)c);
+}
+
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
+    snd_frame();
     u64 now = host_us();
     int f = (int)frame;
     WD("host_frame");
+    if (gs_thread_mode) { /* the renderer finishes the frame; this may wait for the one before */
+        u64 t0 = host_us();
+        gs_thread_frame();
+        gs_us_frame += (u32)(host_us() - t0);
+    }
     if (gpu_on) {
 #ifdef __3DS__
-        float g = 0;
+        float g = gs_thread_mode ? render_gpu_ms : 0;
 #endif
-        if (gs_draw) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
+        if (gs_draw && !gs_thread_mode) { /* a skipped frame leaves the GPU frame open: the screen keeps the last picture */
             u64 t0 = host_us();
+            WD(WD_GRAPHICS);
             gs_hw_frame();
             gs_us_frame += (u32)(host_us() - t0);
 #ifdef __3DS__
@@ -410,14 +754,16 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 #ifdef __3DS__
         static u64 perf_prev;
         if (f >= 0 && perf_prev) /* wall time from the last frame mark: game, GS and waits */
-            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, gs_draw);
+            perf_frame((u32)(now - perf_prev), gs_us_frame, io_us, g, main_draw);
         perf_prev = now;
 #endif
     }
-    if (f >= 0 && dump_wanted(f))
+    if (f >= 0 && dump_wanted(f)) {
+        gs_thread_drain();
         dump_frame(f);
+    }
     if (f >= 0) {
-        if (gs_draw) {
+        if (main_draw) {
             gs_us_draw += gs_us_frame;
             gs_frames_draw++;
             if (gs_us_frame > gs_us_draw_max)
@@ -428,8 +774,49 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         }
     }
     gs_us_frame = 0;
-    gs_stats_reset();
-    gs_trace = trace_frame >= 0 && f + 1 == trace_frame;
+    if (!gs_thread_mode) /* threaded: the render thread does it as it finishes the frame */
+        gs_dirty_frame_end();
+    int next_trace = trace_frame >= 0 && f + 1 == trace_frame;
+    if (!gs_thread_mode) {
+        gs_stats_reset();
+        gs_trace = next_trace;
+    }
+#ifndef __3DS__
+    { /* debug: DOTR_GIF_LOG=prefix with DOTR_GIF_LOG_FRAME=N writes prefix.p1/.p2/.p3 for frame N */
+        static int log_frame = -2;
+        if (log_frame == -2)
+            log_frame = getenv("DOTR_GIF_LOG_FRAME") ? atoi(getenv("DOTR_GIF_LOG_FRAME")) : -1;
+        if (gs_giflog[0]) {
+            for (int k = 0; k < 3; k++) {
+                fclose(gs_giflog[k]);
+                gs_giflog[k] = NULL;
+            }
+            fclose(gs_giflog_all);
+            gs_giflog_all = NULL;
+        }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG"))
+            for (int k = 0; k < 3; k++) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s.p%d", getenv("DOTR_GIF_LOG"), k + 1);
+                gs_giflog[k] = fopen(path, "wb");
+            }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG")) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s.all", getenv("DOTR_GIF_LOG"));
+            gs_giflog_all = fopen(path, "wb");
+        }
+        if (log_frame >= 0 && f + 1 == log_frame && getenv("DOTR_GIF_LOG")) { /* and VRAM at the frame start */
+            extern const uint32_t *gs_vram_words;
+            char path[1024];
+            snprintf(path, sizeof path, "%s.vram", getenv("DOTR_GIF_LOG"));
+            FILE *vf = fopen(path, "wb");
+            if (vf) {
+                fwrite(gs_vram_words, 4, 1 << 20, vf);
+                fclose(vf);
+            }
+        }
+    }
+#endif
 #ifndef __3DS__
     {
         extern int gs_sim_trace;
@@ -446,8 +833,12 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     }
     io_us = io_bytes = 0;
     cur_frame = f + 1;
-    if (no_draw)
-        gs_draw = dump_wanted(f + 1) || dump_wanted(f + 2); /* the display shows the previous frame */
+    if (no_draw) {
+        static int every = -1; /* DOTR_DRAW_EVERY=7: also draw every 7th frame, as the 3DS's frame skip does */
+        if (every < 0)
+            every = getenv("DOTR_DRAW_EVERY") ? atoi(getenv("DOTR_DRAW_EVERY")) : 0;
+        main_draw = dump_wanted(f + 1) || dump_wanted(f + 2) || (every > 0 && (f + 1) % every == 0);
+    }
     if (peek_addr && f % 1000 == 0)
         printf("[peek] frame %d: 0x%08x = 0x%02x\n", f, (unsigned)peek_addr, *(uint8_t *)dotr_ptr(peek_addr, 1));
 #ifdef __3DS__
@@ -461,14 +852,31 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     u32 keys = hidKeysHeld() | keys_latch;
     keys_latch = 0;
     static u32 keys_before;
-    if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) /* tap the touch screen: save the frame */
+    if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) { /* tap the touch screen: save the frame */
+        printf("[frame %5d] screenshot requested\n", f);
         gs_c3d_screenshot();
+    }
+    if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L) &&
+        (keys_before & (KEY_SELECT | KEY_L)) != (KEY_SELECT | KEY_L)) { /* test switch: cycle the models */
+        static const char *const what[3] = {"all drawn", "board and monster models hidden", "all 3D models hidden"};
+        vu1_hle_models = (vu1_hle_models + 1) % 3;
+        printf("[frame %5d] models: %s\n", f, what[vu1_hle_models]);
+    }
+    if ((keys & (KEY_SELECT | KEY_X)) == (KEY_SELECT | KEY_X) &&
+        (keys_before & (KEY_SELECT | KEY_X)) != (KEY_SELECT | KEY_X)) { /* test switch: undrawn-frame skips */
+        draw_skip_mask = draw_skip_mask ? 0 : DRAW_SKIP_DEFAULT;
+        printf("[frame %5d] undrawn frames: %s\n", f, draw_skip_mask ? "stage, units, cards skipped" : "built in full");
+    }
     keys_before = keys;
+    if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L)) /* not passed to the game */
+        keys &= ~(u32)(KEY_SELECT | KEY_L);
+    if ((keys & (KEY_SELECT | KEY_X)) == (KEY_SELECT | KEY_X))
+        keys &= ~(u32)(KEY_SELECT | KEY_X);
     int fast = (keys & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
     if (fast) /* the fast-forward combination is not passed to the game */
         keys &= ~(u32)(KEY_SELECT | KEY_R);
     if (gpu_on)
-        gs_draw = draw_next_frame(fast);
+        main_draw = draw_next_frame(fast);
     pad_3ds = pad_from_3ds(keys);
     int stop = !aptMainLoop() || (keys & (KEY_L | KEY_R | KEY_START)) == (KEY_L | KEY_R | KEY_START);
 #else
@@ -481,8 +889,15 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
                (unsigned)((envGetHeapSize() - mi.uordblks) / 1024), (unsigned)(envGetHeapSize() / 1024));
     }
 #endif
+    if (gs_thread_mode)
+        gs_thread_set_draw(main_draw, next_trace);
+    else {
+        gs_draw = main_draw;
+        if (gs_draw)
+            gs_frame_draw();
+    }
     frame_last = host_us(); /* leave the driver's own logging (and pacing) between frames out */
-    WD("game");
+    WD(game_label);
     return (u32)stop;
 }
 u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
@@ -493,6 +908,8 @@ u32 w2c_env_host_disc_find(struct w2c_env *env, u32 path, u32 sector, u32 size)
         return 0;
     memcpy(dotr_ptr(sector, 4), &s, 4);
     memcpy(dotr_ptr(size, 4), &n, 4);
+    dotr_mark(sector, 4);
+    dotr_mark(size, 4);
     return 1;
 }
 
@@ -507,12 +924,12 @@ u32 w2c_env_host_mc(struct w2c_env *env, u32 op, u32 port, u32 a, u32 b, u32 c, 
     case 2: r = dotr_mc_open((int)port, (const char *)dotr_ptr(a, 1), (int)b); break;
     case 3: r = dotr_mc_close((int)a); break;
     case 4: r = dotr_mc_seek((int)a, (int)b, (int)c); break;
-    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); break;
+    case 5: r = dotr_mc_read((int)a, dotr_ptr(b, c), (int)c); dotr_mark(b, c); break;
     case 6: r = dotr_mc_write((int)a, dotr_ptr(b, c), (int)c); break;
     case 10: r = dotr_mc_flush((int)a); break;
     case 11: r = dotr_mc_mkdir((int)port, (const char *)dotr_ptr(a, 1)); break;
     case 12: r = dotr_mc_chdir((int)port, (const char *)dotr_ptr(a, 1)); break;
-    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); break;
+    case 13: r = dotr_mc_getdir((int)port, (const char *)dotr_ptr(a, 1), (int)b, c ? dotr_ptr(c, 64 * b) : NULL); dotr_mark(c, 64 * b); break;
     default: r = -1; break;
     }
     static const char *const names[14] = {0, 0, "open", "close", "seek", "read", "write", 0, 0, 0,
@@ -527,7 +944,10 @@ u32 w2c_env_host_disc_read(struct w2c_env *env, u32 sector, u32 offset, u32 dst,
 {
     (void)env;
     u64 t0 = host_us();
+    WD("disc");
     u32 n = (u32)iso_read(sector, offset, dotr_ptr(dst, length), length);
+    dotr_mark(dst, length);
+    WD(game_label);
     io_us += (u32)(host_us() - t0);
     io_bytes += n;
     return n;
@@ -554,6 +974,7 @@ u32 w2c_wasi__snapshot__preview1_fd_write(struct w2c_wasi__snapshot__preview1 *w
         total += len;
     }
     memcpy(dotr_ptr(written, 4), &total, 4);
+    dotr_mark(written, 4);
     return 0;
 }
 u32 w2c_wasi__snapshot__preview1_fd_close(struct w2c_wasi__snapshot__preview1 *w, u32 fd)
@@ -580,6 +1001,7 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(struct w2c_wasi__snapshot__previ
     (void)precision;
     u64 ns = host_ms() * 1000000ull;
     memcpy(dotr_ptr(out, 8), &ns, 8);
+    dotr_mark(out, 8);
     return 0;
 }
 
@@ -675,6 +1097,7 @@ static void load_elf(const char *path)
         if (fread(dotr_ptr(vaddr, filesz), 1, filesz, f) != filesz)
             die("short ELF segment");
         memset(dotr_ptr(vaddr, memsz) + filesz, 0, memsz - filesz);
+        dotr_mark(vaddr, memsz);
         printf("[host] loaded ELF segment 0x%06x-0x%06x (%u bytes from file)\n", (unsigned)vaddr,
                (unsigned)(vaddr + memsz), (unsigned)filesz);
     }
@@ -777,6 +1200,16 @@ static int run_boot(u32 frames, u32 verbose)
     return (int)w2c_game_dotr_boot(&game, frames, verbose);
 }
 
+static struct { int boot, frames, verbose, duel, ai0, ai1, deck0, deck1; } game_args;
+static int run_game(void) /* the game's thread when graphics have their own (gs_thread_run_game) */
+{
+    WD(game_label);
+    return game_args.boot ? run_boot((u32)game_args.frames, (u32)game_args.verbose)
+                          : run_duel((u32)game_args.duel, (u32)game_args.ai0, (u32)game_args.ai1,
+                                     (u32)game_args.deck0, (u32)game_args.deck1, (u32)game_args.frames,
+                                     (u32)game_args.verbose);
+}
+
 static int run(int argc, char **argv)
 {
     const char *elf = DOTR_DEFAULT_ELF, *iso = NULL;
@@ -810,7 +1243,7 @@ static int run(int argc, char **argv)
         else if (!strcmp(a, "--gpu-sim")) gpu_on = 1;
         else if (!strcmp(a, "--mc") && v) dotr_mc_dir = argv[++i]; /* memory card directory */
         else if (!strcmp(a, "--peek") && v) peek_addr = (uint32_t)strtoul(argv[++i], NULL, 0); /* debug */
-        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0; /* logic and GS state only, except dumped frames */
+        else if (!strcmp(a, "--no-draw")) no_draw = 1, gs_draw = 0, main_draw = 0; /* logic and GS state only, except dumped frames */
         else if (!strcmp(a, "--seed") && v) seed = (unsigned)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "-vv")) verbose = 2;
@@ -826,17 +1259,67 @@ static int run(int argc, char **argv)
         die("no disc image: pass --iso PATH");
     if (!iso_open(iso))
         die("cannot open the disc image as ISO9660");
+    snd_init(iso);
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
     gs_init();
+    if (getenv("DOTR_SLOW_UPLOADS")) /* debug: the generic per-pixel upload path */
+        gs_fast_uploads = 0;
+    if (getenv("DOTR_VU1_CHECK")) /* compare the VU1 fast path's decoding with the interpreter */
+        gs_vu1_check = 1;
+    if (getenv("DOTR_NO_MODEL_SKIP")) /* compare: build 3D models on frames that are not drawn too */
+        model_skip = 0;
+    if (getenv("DOTR_NO_DEFER")) /* compare: write every upload at once */
+        gs_upload_defer = 0;
+    if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
+        gs_upload_unread_ok = 0;
+    if (getenv("DOTR_DRAW_SKIP"))
+        draw_skip_mask = (unsigned)strtoul(getenv("DOTR_DRAW_SKIP"), 0, 16);
+    if (getenv("DOTR_FRAME_SPEED"))
+        frame_speed_cfg = atoi(getenv("DOTR_FRAME_SPEED"));
+    if (getenv("DOTR_MODELS")) /* the SELECT+L test switch: 1 no board or monster models, 2 no models */
+        vu1_hle_models = atoi(getenv("DOTR_MODELS"));
+    if (getenv("DOTR_SKIP_WORK")) /* 0: skipped frames do the vertex and CLUT work too */
+        gs_skip_work = atoi(getenv("DOTR_SKIP_WORK"));
+    if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
+        gs_vu1 = 0;
+        gs_vu1_hle = 1;
+    }
 #ifdef __3DS__
     gs_poll_hook = poll_keys;
     gpu_on = 1;
     gs_hw_init(gs_c3d_backend());
+    { /* the texture cache: what the linear heap has left, less room for the screenshot buffer,
+       * citro3D's command buffers and allocator slack */
+        u32 lin = linearSpaceFree(), budget = lin > (3u << 20) + (640u << 10) ? lin - (640u << 10) : 3u << 20;
+        if (budget > (6u << 20))
+            budget = 6u << 20;
+        if (!getenv("GS_HW_BUDGET_KB"))
+            gs_hw_set_tex_budget(budget);
+        printf("[gpu] linear heap free %lu KB; texture cache %lu KB\n", (unsigned long)(lin >> 10), (unsigned long)(budget >> 10));
+    }
 #else
     if (gpu_on)
         gs_hw_init(gs_sim_backend());
 #endif
+    { /* DOTR_GS_THREAD: 0 graphics on the game thread, 1 through the queue on it (a check), 2 on two
+       * threads: the game on a new one (3DS: core 1, 80% of it is ours) and graphics on this one
+       * (core 0), with kicks by reference (gs_thread.c). Default: 2 on the 3DS (hold Y at launch for
+       * one core), 0 on the Mac. DOTR_GS_SWAP=0: the old layout (graphics on the new thread);
+       * DOTR_GS_COPY=1: the old copying queue (it lost on the O3DS: 108-119 vs 68-104 ms a frame). */
+#ifdef __3DS__
+        int mode = GS_THREAD_ON;
+#else
+        int mode = GS_THREAD_OFF;
+#endif
+        if (getenv("DOTR_GS_THREAD"))
+            mode = atoi(getenv("DOTR_GS_THREAD"));
+        gs_thread_swap = !getenv("DOTR_GS_SWAP") || atoi(getenv("DOTR_GS_SWAP"));
+        uint32_t ring = getenv("DOTR_GS_COPY") ? 4u << 20 : 256u << 10; /* by reference: 32 bytes a kick */
+        if (mode && gpu_on && gs_thread_start(mode, ring, render_frame_end, render_set_draw, NULL) &&
+            gs_thread_mode == GS_THREAD_ON)
+            gs_poll_hook = NULL; /* the buttons belong to the game thread */
+    }
     wasm_rt_init();
     struct w2c_env env;
     struct w2c_wasi__snapshot__preview1 wasi;
@@ -849,10 +1332,18 @@ static int run(int argc, char **argv)
     build_call_table();
 
     w2c_game_dotr_srand(&game, seed);
+#ifndef __3DS__
+    mac_prof_start();
+#endif
     u64 start = host_ms();
-    int result = boot ? run_boot((u32)frames, (u32)verbose)
-                      : run_duel((u32)duel, (u32)ai0, (u32)ai1, (u32)deck0, (u32)deck1, (u32)frames,
-                                 (u32)verbose);
+    game_args.boot = boot, game_args.frames = frames, game_args.verbose = verbose, game_args.duel = duel;
+    game_args.ai0 = ai0, game_args.ai1 = ai1, game_args.deck0 = deck0, game_args.deck1 = deck1;
+    int result = gs_thread_run_game(run_game);
+    gs_thread_stop();
+    snd_exit();
+#ifndef __3DS__
+    mac_prof_stop();
+#endif
     printf("[host] ran for %llu ms\n", (unsigned long long)(host_ms() - start));
     frame_report();
     gs_report();
@@ -864,6 +1355,9 @@ static int run(int argc, char **argv)
 }
 
 const char *volatile wd_where; /* see watchdog.h */
+const char *volatile wd_where_r;
+volatile unsigned wd_tick_r;
+const char wd_graphics[] = "(graphics)";
 volatile unsigned wd_tick;
 
 #ifdef __3DS__
@@ -887,16 +1381,45 @@ static FILE *log_file;
 static devoptab_t tee_out, tee_err;
 static const devoptab_t *console_out, *console_err;
 
+/* The bottom screen's pinned header (row 0: live speed, rows 1-4: controls) and the scrolling log. */
+static PrintConsole con_header, con_bottom;
+static int hud_ready;
+static LightLock con_lock; /* the game and render threads both print */
+/* Row 0, once a second: frames shown per second, mean ms per frame, game frames per second. Written
+ * straight to the console (not the log, no scrolling): well under 0.1 ms a frame. */
+static void hud_frame(u32 total_us, int drawn)
+{
+    static u64 us;
+    static int frames, shown;
+    us += total_us;
+    frames++;
+    shown += drawn;
+    if (us < 1000000 || !hud_ready)
+        return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "\x1b[1;1H\x1b[32m%4.1f fps shown %4.0f ms %4.1f game fps\x1b[0m",
+                     shown * 1e6 / (double)us, us / 1e3 / frames, frames * 1e6 / (double)us);
+    LightLock_Lock(&con_lock);
+    consoleSelect(&con_header);
+    console_out->write_r(_REENT, NULL, line, (size_t)n);
+    consoleSelect(&con_bottom);
+    LightLock_Unlock(&con_lock);
+    us = 0;
+    frames = shown = 0;
+}
+
 static ssize_t tee_write(const devoptab_t *console, struct _reent *r, void *fd, const char *ptr, size_t len)
 {
     const char *was = wd_where;
     WD("log write");
+    LightLock_Lock(&con_lock);
     if (log_file) {
         fwrite(ptr, 1, len, log_file);
         fflush(log_file);
         fsync(fileno(log_file)); /* commit to the card: a crash shouldn't lose the log's tail */
     }
     ssize_t n = console->write_r(r, fd, ptr, len);
+    LightLock_Unlock(&con_lock);
     WD(was);
     return n;
 }
@@ -930,15 +1453,31 @@ static void wd_say(const char *msg)
     }
 }
 
+/* Write a whole file through the FS service (the watchdog avoids stdio). */
+static void wd_save(const char *path, const void *p, unsigned n)
+{
+    FS_Archive sd;
+    Handle f;
+    if (R_FAILED(FSUSER_OpenArchive(&sd, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""))))
+        return;
+    if (R_SUCCEEDED(FSUSER_OpenFile(&f, sd, fsMakePath(PATH_ASCII, path), FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) {
+        u32 done;
+        FSFILE_SetSize(f, 0);
+        FSFILE_Write(f, &done, 0, p, n, FS_WRITE_FLUSH);
+        FSFILE_Close(f);
+    }
+    FSUSER_CloseArchive(sd);
+}
+
 static void wd_main(void *arg)
 {
     (void)arg;
-    unsigned seen = wd_tick, kicks = 0;
+    unsigned seen = wd_tick + wd_tick_r, kicks = 0;
     int still = 0;
     static char msg[1200];
     while (!wd_quit) {
         svcSleepThread(500 * 1000 * 1000LL);
-        unsigned t = wd_tick;
+        unsigned t = wd_tick + wd_tick_r;
         if (t != seen) {
             if (still >= 2)
                 wd_say("[watchdog] running again\n");
@@ -950,11 +1489,17 @@ static void wd_main(void *arg)
             unsigned num, cur, last;
             gs_c3d_queue_state(&num, &cur, &last);
             int n = snprintf(msg, sizeof msg,
-                             "[watchdog] stuck %d s at \"%s\", frame %d; GPU queue: %u queued, %u sent, %u done:",
-                             still / 2, wd_where ? wd_where : "?", cur_frame, num, cur, last);
+                             "[watchdog] stuck %d s at \"%s\" / render \"%s\", frame %d; GPU queue: %u queued, %u sent, %u done:",
+                             still / 2, wd_where ? wd_where : "?", wd_where_r ? wd_where_r : "?", cur_frame, num, cur, last);
             gs_c3d_queue_dump(msg + n, sizeof msg - n - 2);
             strcat(msg, "\n");
             wd_say(msg);
+            static int dumped;
+            if (!dumped) { /* the stuck GPU work, for decoding on the Mac */
+                dumped = 1;
+                gs_c3d_hang_dump(wd_save);
+                wd_say("[watchdog] saved the stuck command list: hang_hdr/cmd/vbo/mvbo.bin\n");
+            }
             /* Test: if only the last command's completion is missing, deliver it. If the game
              * then runs on with the right picture, the interrupt was lost, not the work. */
             if (gs_c3d_queue_kick()) {
@@ -992,21 +1537,28 @@ static void wd_stop(void)
 
 int main(int argc, char **argv)
 {
+    unsigned fpscr_was = fpu_runfast();
+    /* (framebuffers stay in linear memory: an app may not write VRAM, and the bottom screen's
+     * console draws into its framebuffer with the CPU) */
     gfxInitDefault();
     /* Top screen: the game (present_top). Bottom screen: a short controls card, then the log
      * (40 columns, so the longer log lines wrap; the full log is in the file). Keep the card in
      * step with docs/controls.md and pad_from_3ds. */
-    static PrintConsole header, bottom;
-    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: the controls, pinned; the log scrolls below */
+    PrintConsole header, bottom;
+    consoleInit(GFX_BOTTOM, &header); /* rows 0-5: speed and the controls, pinned; the log scrolls below */
     consoleSetWindow(&header, 0, 0, 40, 6);
-    printf("\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
+    printf("\x1b[32mspeed: measuring...\x1b[0m\n"
+           "\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
-           "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
-           "hold at launch: L=AI duel, R=GPU bench\n"
+           "\x1b[33mSEL+R\x1b[0m fast \x1b[33mSEL+L\x1b[0m models \x1b[33mSEL+X\x1b[0m skip\n"
+           "hold at launch: L duel R bench Y 1-core\n"
            "----------------------------------------");
     bottom = header;
     consoleSetWindow(&bottom, 0, 6, 40, 24);
     consoleSelect(&bottom);
+    con_header = header;
+    con_bottom = bottom;
+    consoleSelect(&con_bottom);
     remove(DOTR_LOG_PREV); /* keep the previous run's log: a hang needs a relaunch to read it */
     rename(DOTR_LOG, DOTR_LOG_PREV);
     log_file = fopen(DOTR_LOG, "w");
@@ -1016,8 +1568,10 @@ int main(int argc, char **argv)
     tee_out.write_r = tee_out_write;
     tee_err = *console_err;
     tee_err.write_r = tee_err_write;
+    LightLock_Init(&con_lock);
     devoptab_list[STD_OUT] = &tee_out;
     devoptab_list[STD_ERR] = &tee_err;
+    hud_ready = 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("[host] log: %s\n", log_file ? DOTR_LOG : "(could not open the log file)");
     bool new3ds = false;
@@ -1026,7 +1580,9 @@ int main(int argc, char **argv)
            new3ds ? "New 3DS" : "Old 3DS", (unsigned long)(envGetHeapSize() / 1024),
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
+    printf("[host] FPSCR was %08x; RunFast (flush-to-zero, default NaN) on\n", fpscr_was);
     wd_start();
+    prof_start();
     dotr_mc_dir = DOTR_SD_DIR "/mc0"; /* memory card port 0 */
     /* The real game flow by default, until L+R+START; hold L at launch for the AI-vs-AI test duel. */
     hidScanInput();
@@ -1049,11 +1605,16 @@ int main(int argc, char **argv)
         return 0;
     }
     int duel_test = (hidKeysHeld() & KEY_L) != 0;
+    if (hidKeysHeld() & KEY_Y) { /* compare: everything on one core */
+        setenv("DOTR_GS_THREAD", "0", 1);
+        printf("[host] Y held: one core (game and graphics on core 0)\n");
+    }
     char *boot_argv[] = {argc > 0 ? argv[0] : (char *)"dotr-headless", (char *)"--boot", (char *)"--frames",
                          (char *)"0", NULL};
     printf("[host] %s\n", duel_test ? "L held: AI-vs-AI test duel"
                                      : "booting the game; A = cross, B = circle; L+R+START quits");
     int result = duel_test ? run(argc, argv) : run(4, boot_argv);
+    prof_stop();
     wd_stop();
     printf("\n[host] exit code %d. Press START to quit.\n", result);
     while (aptMainLoop()) {

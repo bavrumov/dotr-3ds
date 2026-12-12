@@ -3,8 +3,8 @@
  *
  * One frame is Main_LoopProc (main.md) without drawing: pads, sound, file requests, the current
  * mode (SzGame_ModeAct, which calls SzDuel_Act once a frame in a duel), view and unit requests,
- * then the vertical-sync work. Main_Draw and RhBase_FlipBuffer are skipped, so the frame speed is
- * fixed at 1. The duel block layout read here is GAME_DATA.md's "The duel block". */
+ * then Main_Draw and the vertical-sync work. The frame speed is fixed at 1 (the host skips
+ * drawing instead when it falls behind). The duel block layout read here is GAME_DATA.md's "The duel block". */
 #include "platform.h"
 #include <stdint.h>
 
@@ -22,6 +22,7 @@ extern int Main_VSync(void);
 extern int SzGame_AddFrameCount(void);
 extern void SzPad_Act(void);
 extern void SzGame_ModeDraw(void);
+extern void Main_Draw(void);
 extern void ExInitPrim(void);
 extern void ExTermPrim(void);
 extern void SzDuel_DrawAllCard(void);
@@ -78,32 +79,31 @@ static const char *phase_name(int p)
 
 static void frame(void)
 {
+    host_mark(0);
     if (SzGame_GetMode(1) == 1)
         lMain_LoadModel();
+    host_mark(1);
     SzPad_Status();
     SzSound_VSync();
+    host_mark(2);
     SzFile_DoRequest();
+    host_mark(3);
     SzGame_ModeAct();
+    host_mark(4);
     SzView_DoRequest(-1, -1);
+    host_mark(5);
     SzDuel_DoUnitRequest();
-    /* The parts of Main_Draw that carry state: the mode's 2D draw (duel windows and message
-     * boxes), the cards (their session loads the window textures the fades wait on), the fades
-     * (SzGame_ModeAct waits for them) and the last mode draw. The 3D stage, model and effect
-     * passes are skipped (headless; RhModel's multi-motion setup also
-     * traps here, see the KB). Packets land in plain memory and are never shown. */
-    SzGame_ModeDraw();
-    ExInitPrim();
-    SzDuel_DrawAllCard(); /* also starts the card session that loads the window textures */
-    ExTermPrim();
-    SzGame_ModeDrawAfter();
-    SzFade_DispAll();
-    SzGame_ModeDrawLast();
+    host_mark(6);
+    Main_Draw(); /* the whole frame's drawing: view, stage, models (VU1), effects, cards, 2D, fades */
+    host_mark(7);
     RhBase_FlipBuffer();
-    SzGame_SetFrameSpeed(1);
+    SzGame_SetFrameSpeed(host_frame_speed(SzGame_GetMode(1)));
     dotr_platform_frame();
+    host_mark(8);
     Main_VSync();
     SzGame_AddFrameCount();
     SzPad_Act();
+    host_mark(9);
 }
 
 /* main()'s start-up: memory manager, environment, Main_Init. Returns 0 if Main_Init failed. */
@@ -184,8 +184,11 @@ int dotr_boot(int max_frames, int verbose)
                 duel_lp1 = lp1;
             }
             if (phase != duel_phase) {
-                if (verbose)
-                    dotr_log("[frame %5d] phase %d (%s)\n", f, phase, phase_name(phase));
+                /* how a duel ends (84-98) or a surrender (35-38) is always worth a line: a win with
+                 * both sides at full LP was seen once (a deck leader vanished) */
+                if (verbose || phase >= 84 || (phase >= 35 && phase <= 38))
+                    dotr_log("[frame %5d] phase %d (%s); turn side %d; LP %d / %d\n", f, phase, phase_name(phase),
+                             turn, lp0, lp1);
                 duel_phase = phase;
             }
         }
@@ -275,6 +278,27 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
                              SzModel_IsModelStandby(u[0x46]), SzModel_IsModelReady(u[0x46]),
                              SzModel_GetModelType(u[0x46]), u[0x56], u[0x57], u[0x58]);
             }
+            {
+                const unsigned *e = (const unsigned *)(d + 0x6e8);
+                const unsigned short *t = (const unsigned short *)(d + 0x700);
+                dotr_log("[frame %5d]   effect eNO %u from 0x%x to 0x%x par 0x%x; temp %04x %04x %04x %04x\n", f, e[0],
+                         e[1], e[2], e[3], t[0], t[1], t[2], t[3]);
+            }
+            for (int k = 0; k < 2; k++) { /* the move's two units (duel+0x6c8 mover, +0x6cc target) */
+                const unsigned char *u = *(const unsigned char *const *)(d + 0x6c8 + 4 * k);
+                if (u)
+                    dotr_log("[frame %5d]   duo %s at 0x%x: C %d->%d M %d->%d dir 0x%02x b56 0x%02x b57 0x%02x b58 0x%02x"
+                             " model %d standby %d\n", f, k ? "target" : "mover", (unsigned)(unsigned long)u,
+                             u[0x52], u[0x50], u[0x53], u[0x51], u[0x56], u[0x56], u[0x57], u[0x58], u[0x46],
+                             SzModel_IsModelStandby(u[0x46]));
+            }
+            for (int side = 0; side < 2; side++) /* every unit whose fade has not reached its goal */
+                for (int id = 0; id < 11; id++) {
+                    const unsigned char *u = (const unsigned char *)SzDuel_GetUnit(side, id);
+                    if (u && (u[0x52] != u[0x50] || u[0x53] != u[0x51]))
+                        dotr_log("[frame %5d]   unit %d/%d moving: C %d->%d M %d->%d dir 0x%02x status 0x%02x\n", f,
+                                 side, id, u[0x52], u[0x50], u[0x53], u[0x51], u[0x56], u[0x57]);
+                }
             dotr_log("[frame %5d]   option 3D battle %d, d38 %d, d54 %d\n", f, SzData_GetOption(0, 1), d[0xd38],
                      d[0xd54]);
             int ready = 0, standby = 0, typed = 0;

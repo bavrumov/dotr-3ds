@@ -23,10 +23,13 @@ struct vtx {
  * moves only when a write changes the contents, so re-sending the same data keeps it. */
 extern uint32_t gs_page_gen[512];
 extern uint32_t gs_clut_gen;
+extern uint32_t gs_state_gen; /* gs.c: drawing state, GS memory or CLUT changed */
 extern const uint32_t *gs_vram_words; /* 1 M words */
 
 /* Texel (x, y) of the texture tex0 with the current CLUT and TEXA, as 0xAABBGGRR. */
 uint32_t gs_texel(uint64_t tex0, uint32_t x, uint32_t y);
+int gs_clut_alpha1(uint64_t tex0);
+int gs_texels(uint64_t tex0, uint32_t x0, uint32_t y0, int w, int h, uint32_t *out);
 /* Hash of the CLUT entries tex0 uses (0 for a non-paletted format). */
 uint64_t gs_clut_hash(uint64_t tex0);
 uint64_t gs_reg_texa(void);
@@ -35,5 +38,13 @@ uint64_t gs_reg_texa(void);
  * 3 triangle, 6 sprite (a, b). attr: PRIM or PRMODE, as the GS uses them. */
 extern void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                           const struct ctx *cx, uint64_t attr);
+
+/* VU1 batches (vu1_hle.c) for the GPU's vertex shader; set by gs_hw_init. */
+struct vu1_mesh;
+/* Deferred uploads: gs.c names a page's contents with an id (its texture-cache identity) without
+ * writing it, and gs_hw.c asks for the real contents before hashing a page. */
+void gs_hw_page_id(unsigned page, uint64_t id);
+void gs_page_need(unsigned page);
+extern void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 
 #endif
