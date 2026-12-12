@@ -39,6 +39,9 @@ DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
  * model animation, camera moves and their sound cues advance by it), given the top mode. */
 /* Profiler mark: the game thread's time from here on counts as part id (main.c mark_names). */
 DOTR_IMPORT(host_mark) void host_mark(int id);
+/* Non-zero when Main_Draw's part id (a host_mark id) may be left out of this frame: the frame
+ * will not be drawn and the host allows it for that part. */
+DOTR_IMPORT(host_draw_skip) int host_draw_skip(int id);
 DOTR_IMPORT(host_frame_speed) int host_frame_speed(int top);
 /* Non-zero when the frame being built will be drawn. The host draws only some frames when the
  * console is slow; on the others the game may leave out work that only feeds drawing. */

@@ -199,6 +199,20 @@ static const char *const mark_names[24] = {
     "g mode draw", "g text", "g stage after", "g motion blur", "g draw units", "g effects", "g cards",
     "g mode draw after", "g fades", "g mode draw last"};
 const char *game_label = "game";
+/* host_draw_skip: Main_Draw parts left out of undrawn frames, a mask of host_mark ids
+ * (DOTR_DRAW_SKIP=hex on macOS). */
+/* Default: the duel stage (12), its second pass (16), units (18) and cards (20). Tutorial, 59
+ * frames: the game's flow unchanged; cards and the second pass change no pixel; the stage and
+ * units only shift where an animation (a highlight's pulse, a leader's turn) is in its cycle.
+ * Leaving out the mode's own drawing (14, 21) breaks frames and the flow. */
+#define DRAW_SKIP_DEFAULT 0x151000u
+unsigned draw_skip_mask = DRAW_SKIP_DEFAULT;
+u32 w2c_env_host_draw_wanted(struct w2c_env *env);
+u32 w2c_env_host_draw_skip(struct w2c_env *env, u32 id)
+{
+    (void)env;
+    return id < 32 && (draw_skip_mask >> id & 1) && !w2c_env_host_draw_wanted(env);
+}
 void w2c_env_host_mark(struct w2c_env *env, u32 id)
 {
     (void)env;
@@ -821,9 +835,16 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
         vu1_hle_models = (vu1_hle_models + 1) % 3;
         printf("[frame %5d] models: %s\n", f, what[vu1_hle_models]);
     }
+    if ((keys & (KEY_SELECT | KEY_X)) == (KEY_SELECT | KEY_X) &&
+        (keys_before & (KEY_SELECT | KEY_X)) != (KEY_SELECT | KEY_X)) { /* test switch: undrawn-frame skips */
+        draw_skip_mask = draw_skip_mask ? 0 : DRAW_SKIP_DEFAULT;
+        printf("[frame %5d] undrawn frames: %s\n", f, draw_skip_mask ? "stage, units, cards skipped" : "built in full");
+    }
     keys_before = keys;
     if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L)) /* not passed to the game */
         keys &= ~(u32)(KEY_SELECT | KEY_L);
+    if ((keys & (KEY_SELECT | KEY_X)) == (KEY_SELECT | KEY_X))
+        keys &= ~(u32)(KEY_SELECT | KEY_X);
     int fast = (keys & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
     if (fast) /* the fast-forward combination is not passed to the game */
         keys &= ~(u32)(KEY_SELECT | KEY_R);
@@ -1224,6 +1245,8 @@ static int run(int argc, char **argv)
         gs_upload_defer = 0;
     if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
         gs_upload_unread_ok = 0;
+    if (getenv("DOTR_DRAW_SKIP"))
+        draw_skip_mask = (unsigned)strtoul(getenv("DOTR_DRAW_SKIP"), 0, 16);
     if (getenv("DOTR_FRAME_SPEED"))
         frame_speed_cfg = atoi(getenv("DOTR_FRAME_SPEED"));
     if (getenv("DOTR_MODELS")) /* the SELECT+L test switch: 1 no board or monster models, 2 no models */
@@ -1497,7 +1520,7 @@ int main(int argc, char **argv)
     printf("\x1b[32mspeed: measuring...\x1b[0m\n"
            "\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
-           "\x1b[33mSEL+R\x1b[0m fast \x1b[33mSEL+L\x1b[0m models tap: screenshot\n"
+           "\x1b[33mSEL+R\x1b[0m fast \x1b[33mSEL+L\x1b[0m models \x1b[33mSEL+X\x1b[0m skip\n"
            "hold at launch: L duel R bench Y 1-core\n"
            "----------------------------------------");
     bottom = header;
