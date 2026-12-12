@@ -746,7 +746,7 @@ static void slots_init(void)
         return;
     static const uint32_t ps[4] = {PSMCT32, PSMCT16, PSMT8, PSMT4};
     for (int t = 0; t < 4; t++) {
-        uint32_t bw, bh, pw, ph;
+        uint32_t bw = 8, bh = 8, pw = 64, ph = 32;
         psm_page(ps[t], &pw, &ph);
         psm_block(ps[t], &bw, &bh);
         uint32_t cols = pw / bw;
