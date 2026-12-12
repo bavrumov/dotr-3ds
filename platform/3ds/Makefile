@@ -8,6 +8,8 @@
 # and the .iso to sdmc:/3ds/dotr/. Neither is part of the build. The log is also written to
 # sdmc:/3ds/dotr/dotr-headless.log.
 
+-include local.mk # your own settings (not tracked), e.g. APP_AUTHOR := Your Name
+APP_AUTHOR ?= dotr-3ds contributors
 DEVKITPRO ?= /opt/devkitpro
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
 CTRULIB := $(DEVKITPRO)/libctru
@@ -54,7 +56,7 @@ ICON := $(firstword $(wildcard icon/local.png) icon/default.png)
 all: $(TARGET).3dsx
 
 $(OUT)/$(TARGET).smdh: $(ICON) Makefile | $(OUT)
-	$(SMDHTOOL) --create "DotR 3DS" "Duelists of the Roses port (headless)" "dotr-3ds contributors" $(ICON) $@
+	$(SMDHTOOL) --create "DotR 3DS" "Duelists of the Roses port (headless)" "$(APP_AUTHOR)" $(ICON) $@
 
 $(TARGET).3dsx: $(OUT)/$(TARGET).elf $(OUT)/$(TARGET).smdh
 	$(3DSXTOOL) $< $@ --smdh=$(OUT)/$(TARGET).smdh

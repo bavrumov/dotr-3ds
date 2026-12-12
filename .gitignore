@@ -8,3 +8,8 @@ out/
 __pycache__/
 platform/3ds/icon/local.png
 platform/3ds/icon/dotr.png
+# personal and machine-local settings
+CLAUDE.md
+local.cmake
+platform/3ds/local.mk
+tools/.ftp

@@ -9,10 +9,12 @@
 # appends rather than truncates), uploads, downloads the file again and compares checksums,
 # then fails if any .3dsx is left under /3ds/dotr/.
 #
-# Set DOTR_FTP=host:port to use another address.
+# The 3DS's ftpd address (host:port, shown by ftpd): DOTR_FTP, or else the first line of
+# tools/.ftp (not tracked).
 set -eu
 
-HOST=${DOTR_FTP:-192.0.2.1:5000}
+HOST=${DOTR_FTP:-$(head -n 1 "$(dirname "$0")/.ftp" 2>/dev/null || true)}
+[ -n "$HOST" ] || { echo "upload3ds: set DOTR_FTP=host:port (ftpd on the 3DS) or write it to tools/.ftp" >&2; exit 1; }
 REMOTE=/3ds/dotr-headless.3dsx
 LOCAL=${1:-$(cd "$(dirname "$0")/.." && pwd)/platform/3ds/dotr-headless.3dsx}
 URL=ftp://$HOST

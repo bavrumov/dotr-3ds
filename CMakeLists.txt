@@ -15,9 +15,11 @@ project(dotr_headless LANGUAGES C)
 # The upstream decomp is only read. Nothing from the disc is embedded: the executable loads the
 # game's ELF and reads the ISO at run time.
 
+# Your own paths may go in local.cmake (not tracked), e.g. set(DOTR_DECOMP /path/to/decomp CACHE PATH "").
+include(${CMAKE_SOURCE_DIR}/local.cmake OPTIONAL)
 set(DOTR_DECOMP "${CMAKE_SOURCE_DIR}/../dotr-decompilation" CACHE PATH
     "Upstream decomp checkout with `make prepare` done (out/ntsc-u/SLUS_205.15)")
-set(DOTR_ISO_DIR "${CMAKE_SOURCE_DIR}/../Yu-Gi-Oh Duelists of the Roses PS2" CACHE PATH
+set(DOTR_ISO_DIR "${CMAKE_SOURCE_DIR}/../disc" CACHE PATH
     "Directory holding the disc image (.iso); --iso overrides it at run time")
 
 # The wasm module's own stack (only locals whose address is taken live there). The module region
