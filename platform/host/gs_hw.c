@@ -1221,12 +1221,15 @@ static void hw_mesh_body(const struct vu1_mesh *m, const struct ctx *cx, uint64_
             }
             v->p[3] = 1.0f;
         }
-        for (int k = 0; k < 8 && inside; k++) {
-            float c4[4] = {k & 1 ? hi[0] : lo[0], k & 2 ? hi[1] : lo[1], k & 4 ? hi[2] : lo[2], 1.0f};
-            float cx = dot4(u.pos[0], c4), cy = dot4(u.pos[1], c4), cw = dot4(u.pos[3], c4);
-            float g = GUARD * cw;
-            if (!(cw > 1e-6f && cx <= g && -cx <= g && cy <= g && -cy <= g) ||
-                (m->has_near && !(dot4(m->near, c4) >= 0)))
+        /* each plane's least value over the box: at its centre less the extents weighted by the
+         * plane's absolute coefficients (one dot product a plane, not one a corner) */
+        float ce[3] = {(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
+        float ex[3] = {(hi[0] - lo[0]) * 0.5f, (hi[1] - lo[1]) * 0.5f, (hi[2] - lo[2]) * 0.5f};
+        for (int k = 0; k < npl && inside; k++) {
+            const float *r = pl[k];
+            float d = ((r[0] * ce[0] + r[1] * ce[1]) + (r[2] * ce[2] + r[3])) -
+                      ((fabsf(r[0]) * ex[0] + fabsf(r[1]) * ex[1]) + fabsf(r[2]) * ex[2]);
+            if (k == 0 ? !(d > 1e-6f) : !(d >= 0)) /* w > 1e-6; the others >= 0 (NaN fails) */
                 inside = 0;
         }
         for (int i = 0; i < m->n && !inside; i++) { /* the box crosses a plane: per vertex */

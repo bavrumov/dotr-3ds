@@ -377,6 +377,16 @@ static void gs_report(void)
 #else
             const double tick_ns = 1.0, cyc = 0.268; /* ns; as 268 MHz cycles */
 #endif
+            {
+                unsigned long long t0 = 0, t1 = 0;
+#ifdef __3DS__
+                t0 = svcGetSystemTick();
+                for (int i = 0; i < 1000; i++)
+                    (void)svcGetSystemTick();
+                t1 = svcGetSystemTick();
+#endif
+                printf("[time] reading the clock costs %.0f cycles\n", (double)(t1 - t0) / 1000.0);
+            }
             printf("[time] skinning %.0f ms, %.0f %s a bone, %.2f matrix loads a bone; mesh path %.0f ms, %.0f %s a batch, "
                    "%.0f a vertex\n",
                    vu1_hle_skin_ticks * tick_ns / 1e6,
