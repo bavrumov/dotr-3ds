@@ -15,10 +15,10 @@ unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
 unsigned long long vu1_hle_skin_ticks, vu1_hle_skin_loads; /* CPU ticks in skinned(), matrix block loads there */
 #ifdef __3DS__
 #include <3ds.h>
-static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
+__attribute__((unused)) static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
 #else
 #include <time.h>
-static inline unsigned long long ticks(void)
+__attribute__((unused)) static inline unsigned long long ticks(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -133,7 +133,9 @@ static void header(struct vu1_mesh *m, uint32_t a)
  * min(max(n, 0) * vf22 + vf21, vf23) and Q = 1 / sum.w. */
 static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
 {
+#ifdef DOTR_TIME
     unsigned long long t0 = ticks();
+#endif
     const float *k22 = qf(61);
     uint32_t cached = 0x7fff; /* vi9 */
     struct { uint32_t blk; float cols[4][4], lc[3][4]; } bc[8];
@@ -202,7 +204,9 @@ static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
     }
     m->frow[0] = m->frow[1] = m->frow[2] = 0.0f;
     m->frow[3] = 1.0f; /* fog from sum.w */
+#ifdef DOTR_TIME
     vu1_hle_skin_ticks += ticks() - t0;
+#endif
     return a;
 }
 

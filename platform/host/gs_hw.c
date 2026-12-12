@@ -38,9 +38,9 @@ static uint64_t now_us(void)
 struct gs_hw_stats gs_hw_stats;
 unsigned long long gs_hw_mesh_ticks; /* in hw_mesh (3DS: CPU ticks; elsewhere ns) */
 #ifdef __3DS__
-static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
+__attribute__((unused)) static inline unsigned long long ticks(void) { return svcGetSystemTick(); }
 #else
-static inline unsigned long long ticks(void)
+__attribute__((unused)) static inline unsigned long long ticks(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -724,6 +724,8 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
 
     /* texture: the window the vertices' texel coordinates span; s, t relative to it */
     float s_[3] = {0, 0, 0}, t_[3] = {0, 0, 0}, w_[3] = {1, 1, 1};
+    float ru[3] = {0, 0, 0}, rv[3] = {0, 0, 0}; /* render target: its screen pixel under each vertex */
+    const void *rt_src = NULL;
     if (st.comb != GPU_COMB_COLOR && map_rt_tex) {
         /* texels are the target's pixels (TBW = FBW): to screen pixels, then the target's s, t */
         int fst = bits(attr, 8, 1);
@@ -731,8 +733,11 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
             float u, t;
             texel_of(v[i], fst, (float)(1u << bits(cx->tex0, 26, 4)), (float)(1u << bits(cx->tex0, 30, 4)), &u, &t,
                      &w_[i]);
-            be->rt_coord(map_rt_tex, u * (GPU_W / 640.0f), t * (GPU_H / 448.0f), &s_[i], &t_[i]);
+            ru[i] = u * (GPU_W / 640.0f);
+            rv[i] = t * (GPU_H / 448.0f);
+            be->rt_coord(map_rt_tex, ru[i], rv[i], &s_[i], &t_[i]);
         }
+        rt_src = map_rt_tex;
         st.tex = map_rt_tex;
         st.wrap_s = st.wrap_t = 0;
         gs_hw_stats.rt_reads++;
@@ -806,7 +811,10 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
     switch (kind) {
     case 6: { /* sprite: flat, b's colour and Z; clipped to SCISSOR */
         float x0 = (float)a->x, y0 = (float)a->y, x1 = (float)b->x, y1 = (float)b->y;
-        float s0 = s_[0], t0 = t_[0], s1 = s_[1], t1 = t_[1];
+        /* a render target's s, t need not follow x, y (the 3DS stores its targets turned a quarter):
+         * clip in its pixels, then ask for each corner's s, t */
+        float s0 = rt_src ? ru[0] : s_[0], t0 = rt_src ? rv[0] : t_[0], s1 = rt_src ? ru[1] : s_[1],
+              t1 = rt_src ? rv[1] : t_[1];
         float cx0 = bits(cx->scissor, 0, 11) * 16.0f, cx1 = (bits(cx->scissor, 16, 11) + 1) * 16.0f;
         float cy0 = bits(cx->scissor, 32, 11) * 16.0f, cy1 = (bits(cx->scissor, 48, 11) + 1) * 16.0f;
         if (x0 > x1) { float f = x0; x0 = x1; x1 = f; f = s0; s0 = s1; s1 = f; }
@@ -819,10 +827,16 @@ static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const st
         if (y1 > cy1) { t1 -= (t1 - t0) * (y1 - cy1) / (y1 - y0); y1 = cy1; }
         float z = zmap(cx, b->z);
         struct gpu_vertex q[4];
-        put(&q[0], x0 * SX, y0 * SY, z, 1, s0, t0, b->rgba);
-        put(&q[1], x1 * SX, y0 * SY, z, 1, s1, t0, b->rgba);
-        put(&q[2], x0 * SX, y1 * SY, z, 1, s0, t1, b->rgba);
-        put(&q[3], x1 * SX, y1 * SY, z, 1, s1, t1, b->rgba);
+        float cs[4] = {s0, s1, s0, s1}, ct[4] = {t0, t0, t1, t1};
+        if (rt_src)
+            for (int k = 0; k < 4; k++) {
+                float u = cs[k], w = ct[k];
+                be->rt_coord(rt_src, u, w, &cs[k], &ct[k]);
+            }
+        put(&q[0], x0 * SX, y0 * SY, z, 1, cs[0], ct[0], b->rgba);
+        put(&q[1], x1 * SX, y0 * SY, z, 1, cs[1], ct[1], b->rgba);
+        put(&q[2], x0 * SX, y1 * SY, z, 1, cs[2], ct[2], b->rgba);
+        put(&q[3], x1 * SX, y1 * SY, z, 1, cs[3], ct[3], b->rgba);
         quad(q);
         break;
     }
@@ -1090,9 +1104,13 @@ static int mesh_state(const struct vu1_mesh *m, const struct ctx *cx, uint64_t a
 static void hw_mesh_body(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
 {
+#ifdef DOTR_TIME /* a clock read costs ~200 cycles on the 3DS: only when measuring */
     unsigned long long t0 = ticks();
     hw_mesh_body(m, cx, attr);
     gs_hw_mesh_ticks += ticks() - t0;
+#else
+    hw_mesh_body(m, cx, attr);
+#endif
 }
 static void hw_mesh_body(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
 {
