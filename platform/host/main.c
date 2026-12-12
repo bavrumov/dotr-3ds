@@ -192,6 +192,14 @@ static int model_skip = 1;
 /* The game thread's draw flag for the frame being run. gs_draw is the graphics side's: the same
  * without the render queue, and set from the queue's frame records with it (gs_thread.c). */
 static int main_draw = 1;
+/* host_frame_speed: 1 everywhere; DOTR_FRAME_SPEED=n (macOS) gives n in duels and the campaign. */
+int frame_speed_cfg = 1;
+u32 w2c_env_host_frame_speed(struct w2c_env *env, u32 top)
+{
+    (void)env;
+    return (top == 1 || top == 11) ? (u32)frame_speed_cfg : 1;
+}
+
 u32 w2c_env_host_draw_wanted(struct w2c_env *env)
 {
     (void)env;
@@ -1202,6 +1210,8 @@ static int run(int argc, char **argv)
         gs_upload_defer = 0;
     if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
         gs_upload_unread_ok = 0;
+    if (getenv("DOTR_FRAME_SPEED"))
+        frame_speed_cfg = atoi(getenv("DOTR_FRAME_SPEED"));
     if (getenv("DOTR_MODELS")) /* the SELECT+L test switch: 1 no board or monster models, 2 no models */
         vu1_hle_models = atoi(getenv("DOTR_MODELS"));
     if (getenv("DOTR_SKIP_WORK")) /* 0: skipped frames do the vertex and CLUT work too */

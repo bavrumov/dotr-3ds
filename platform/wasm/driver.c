@@ -89,7 +89,7 @@ static void frame(void)
     SzDuel_DoUnitRequest();
     Main_Draw(); /* the whole frame's drawing: view, stage, models (VU1), effects, cards, 2D, fades */
     RhBase_FlipBuffer();
-    SzGame_SetFrameSpeed(1);
+    SzGame_SetFrameSpeed(host_frame_speed(SzGame_GetMode(1)));
     dotr_platform_frame();
     Main_VSync();
     SzGame_AddFrameCount();

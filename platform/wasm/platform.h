@@ -35,6 +35,9 @@ DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);
  * 0x0004 L1, 0x0008 R1, 0x0001 L2, 0x0002 R2, 0x0010 triangle, 0x0020 circle, 0x0040 cross,
  * 0x0080 square. */
 DOTR_IMPORT(host_pad) uint32_t host_pad(int port);
+/* The game's frame speed for the next frame (SzGame_SetFrameSpeed: vertical syncs a frame takes;
+ * model animation, camera moves and their sound cues advance by it), given the top mode. */
+DOTR_IMPORT(host_frame_speed) int host_frame_speed(int top);
 /* Non-zero when the frame being built will be drawn. The host draws only some frames when the
  * console is slow; on the others the game may leave out work that only feeds drawing. */
 DOTR_IMPORT(host_draw_wanted) int host_draw_wanted(void);
