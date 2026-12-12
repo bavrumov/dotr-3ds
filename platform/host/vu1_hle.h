@@ -52,6 +52,7 @@ void vu1_hle_fill(const struct vu1_mesh *m);
 
 /* Decode one MSCAL at pc (0: the dispatcher) and hand each batch to draw, in kick order.
  * Returns 0 when the program is not one the fast path knows (nothing drawn). */
+extern volatile int vu1_hle_models; /* test switch: 0 all, 1 none from program 0x030, 2 none */
 int vu1_hle_run(int pc, void (*draw)(const struct vu1_mesh *m));
 
 /* What the program kicks for vertex i: S, T, Q; R, G, B, A; X, Y (12.4, offset included), Z. */

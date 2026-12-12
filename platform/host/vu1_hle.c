@@ -9,6 +9,7 @@
 #include <string.h>
 
 unsigned vu1_hle_batches, vu1_hle_verts, vu1_hle_unknown;
+unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
 
 #define MAXV 1024
 static float vp[MAXV][4], vn[MAXV][4], vst[MAXV][2];
@@ -83,7 +84,8 @@ static void rigid_vertex(uint32_t a, int i)
     vp[i][3] = 1.0f;
 }
 
-int vu1_hle_lazy = 1; /* gs_hw.c converts rigid batches itself */
+int vu1_hle_lazy = 1;
+volatile int vu1_hle_models = 0; /* test switch: 0 all models, 1 none from program 0x030 (board, monsters), 2 none */ /* gs_hw.c converts rigid batches itself */
 
 void vu1_hle_fill(const struct vu1_mesh *m)
 {
@@ -144,10 +146,13 @@ static uint32_t skinned(struct vu1_mesh *m, uint32_t a)
                 }
             }
             a += 3;
+            vu1_hle_skin_bones++;
         } while (--bones > 0);
         memcpy(vp[i], ps, sizeof ps);
         memcpy(vn[i], ns, sizeof ns);
     }
+    vu1_hle_skin_batches++;
+    vu1_hle_skin_verts += (unsigned)m->n;
     identity(m->m, 4);
     identity(m->lc, 3);
     for (int c = 0; c < 3; c++) {
@@ -259,6 +264,8 @@ int vu1_hle_run(int pc, void (*draw)(const struct vu1_mesh *m))
     case 0x008: /* one-off setup at boot (fog limit, clip constants) */
         return 1;
     case 0x030:
+        if (vu1_hle_models == 1)
+            return 1;
         run_030(vu1_top, draw);
         return 1;
     case 0x1a4:

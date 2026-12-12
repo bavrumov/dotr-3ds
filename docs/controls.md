@@ -14,6 +14,9 @@ Also shown on the 3DS bottom screen. The mapping lives in `pad_from_3ds` in `pla
 | START | START | |
 | SELECT | SELECT | |
 | L + R + START | — | Quit |
+| SELECT + R | — | Fast-forward while held |
+| SELECT + L | — | Speed test: cycle 3D models (all drawn → board and monsters hidden → all 3D hidden); logged as `models:` |
+| Tap the touch screen | — | Screenshot to `/3ds/dotr/` |
 | Hold L at launch | — | Run the AI-vs-AI test duel instead of the game |
 | Hold Y at launch | — | One core (game and graphics both on core 0), for comparison; the default runs the game on core 1 and graphics on core 0 |
 

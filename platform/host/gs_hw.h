@@ -44,6 +44,12 @@ struct vu1_mesh;
  * writing it, and gs_hw.c asks for the real contents before hashing a page. */
 void gs_hw_page_id(unsigned page, uint64_t id);
 void gs_page_need(unsigned page);
+/* The model cache: where the quadwords a, a+3, ... a+3(n-1) of VU1 memory came from (one plain
+ * UNPACK from main RAM), and whether that memory is unwritten since a dirty epoch. */
+struct gs_vu_src { const uint8_t *src; uint32_t bytes, fmt; };
+int gs_vu_lane(uint32_t a, int n, struct gs_vu_src *o);
+uint32_t gs_dirty_epoch_now(void);
+int gs_src_unwritten(const void *src, uint32_t bytes, uint32_t since);
 extern void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 
 #endif

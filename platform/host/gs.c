@@ -1743,7 +1743,7 @@ static void vif_mscal(int pc)
     WD("vu1 decode");
     if (gs_vu1)
         vu1_run(pc, xgkick);
-    else if (gs_vu1_hle && (gs_draw || gs_vu1_check)) /* a skipped frame draws nothing: no need to decode */
+    else if (gs_vu1_hle && (gs_draw || gs_vu1_check) && (vu1_hle_models < 2 || gs_vu1_check)) /* a skipped frame draws nothing: no need to decode */
         vu1_hle_run(pc, gs_mesh);
     WD(was);
 }
@@ -1756,6 +1756,38 @@ static inline uint32_t unpack_elem(const uint8_t *d, uint32_t k, uint32_t vl, in
     case 1: { uint16_t v; memcpy(&v, d + k * 2, 2); return usn ? v : (uint32_t)(int32_t)(int16_t)v; }
     default: return usn ? d[k] : (uint32_t)(int32_t)(int8_t)d[k];
     }
+}
+
+/* Where VU1 memory came from (for the model cache in gs_hw.c): the plain UNPACK from main RAM
+ * that wrote each quadword, and which of its vectors it was. 0: anything else. */
+#define UREC 1024
+static struct { uint32_t serial; const uint8_t *src; uint32_t esize, fmt; } urec[UREC];
+static uint32_t useq, vu_prov[1024];
+static uint16_t vu_elem[1024];
+
+int gs_vu_lane(uint32_t a, int n, struct gs_vu_src *o)
+{
+    uint32_t p = vu_prov[a & 0x3ffu];
+    if (!p || urec[p & (UREC - 1)].serial != p || n < 1)
+        return 0;
+    uint32_t e0 = vu_elem[a & 0x3ffu];
+    uint32_t step = n > 1 ? (uint32_t)(uint16_t)(vu_elem[(a + 3) & 0x3ffu] - e0) : 1;
+    for (int i = 1; i < n; i++) {
+        uint32_t q = (a + 3u * (uint32_t)i) & 0x3ffu;
+        if (vu_prov[q] != p || vu_elem[q] != (uint16_t)(e0 + step * (uint32_t)i))
+            return 0;
+    }
+    o->src = urec[p & (UREC - 1)].src + (size_t)e0 * urec[p & (UREC - 1)].esize;
+    o->bytes = ((uint32_t)(n - 1) * step + 1) * urec[p & (UREC - 1)].esize;
+    o->fmt = urec[p & (UREC - 1)].fmt | step << 8;
+    return 1;
+}
+
+uint32_t gs_dirty_epoch_now(void) { return dirty_epoch; }
+int gs_src_unwritten(const void *src, uint32_t bytes, uint32_t since)
+{
+    return gs_upload_unread_ok && src_clean((const uint32_t *)((uintptr_t)src & ~(uintptr_t)3),
+                                            (bytes + ((uintptr_t)src & 3) + 3) / 4, since);
 }
 
 unsigned gs_unpack_kinds[64][4]; /* debug: UNPACK counts by format, [fmt][masked|usn<<1] */
@@ -1783,7 +1815,17 @@ static void vif_unpack(const uint32_t *data, uint32_t got)
     if (!masked && vif.mode == 0 && cl >= wl && vl <= 1 && (vn == 2 || vn == 3)) {
         uint32_t avail = got * 32 / (32u >> vl); /* elements in the stream */
         uint32_t cyc = 0, row = addr;
+        uint32_t ser = 0;
+        if (in_ram(data, got)) {
+            ser = ++useq ? useq : ++useq;
+            urec[ser & (UREC - 1)].serial = ser;
+            urec[ser & (UREC - 1)].src = d;
+            urec[ser & (UREC - 1)].esize = elems * (vl ? 2u : 4u);
+            urec[ser & (UREC - 1)].fmt = (cmd & 0xfu) | usn << 4;
+        }
         for (uint32_t i = 0; i < n; i++) {
+            vu_prov[(row + cyc) & 0x3ffu] = ser;
+            vu_elem[(row + cyc) & 0x3ffu] = (uint16_t)i;
             uint32_t *m = (uint32_t *)(vu1_mem + (((row + cyc) & 0x3ffu) << 4));
             if (vl == 0) {
                 const uint32_t *w = (const uint32_t *)d + k;
@@ -1850,6 +1892,7 @@ static void vif_unpack(const uint32_t *data, uint32_t got)
                 k += elems;
             }
         }
+        vu_prov[q & 0x3ffu] = 0;
         uint32_t *m = (uint32_t *)(vu1_mem + ((q & 0x3ffu) << 4));
         uint32_t mrow = cyc < 3 ? cyc : 3;
         for (int c = 0; c < 4; c++) {

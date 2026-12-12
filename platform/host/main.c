@@ -243,7 +243,7 @@ static double gpu_ms_sum, gpu_ms_max;
 /* GS time per frame, split by whether the frame was rasterized. */
 static u32 gs_us_frame;
 static u64 gs_us_draw, gs_us_nodraw;
-static int gs_frames_draw, gs_frames_nodraw;
+int gs_frames_draw; static int gs_frames_nodraw;
 static u32 gs_us_draw_max;
 
 void w2c_env_host_gs_sync(struct w2c_env *env)
@@ -322,6 +322,17 @@ static void gs_report(void)
                "%u not decoded; %u triangles non-finite, %u clipped\n",
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
                vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
+        {
+            extern unsigned long long gs_hw_mc_hit, gs_hw_mc_miss, gs_hw_mc_unknown, gs_hw_mc_dirty, gs_hw_mc_resets;
+            unsigned long long t = gs_hw_mc_hit + gs_hw_mc_miss + gs_hw_mc_unknown;
+            printf("[gpu] model cache: %llu batches, reused %.1f%%, rebuilt %.1f%% (%llu as their source was written), source unknown %.1f%%; store full %llu times\n", t,
+                   t ? 100.0 * gs_hw_mc_hit / t : 0.0, t ? 100.0 * gs_hw_mc_miss / t : 0.0, gs_hw_mc_dirty,
+                   t ? 100.0 * gs_hw_mc_unknown / t : 0.0, gs_hw_mc_resets);
+            extern unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
+            printf("[gpu] skinned (bone-animated) batches %llu, vertices %llu (%.0f a frame), bones per vertex %.2f\n",
+                   vu1_hle_skin_batches, vu1_hle_skin_verts, (double)vu1_hle_skin_verts / n,
+                   vu1_hle_skin_verts ? (double)vu1_hle_skin_bones / (double)vu1_hle_skin_verts : 0.0);
+        }
         printf("[gpu] textures: %u hits, %u found by contents, %u decoded (%u texels, %.1f ms), "
                "hashing %.1f ms, %u evicted, %u failed; %u live, %u KB; at most %u KB in one frame\n",
                h->tex_hits, h->tex_rehash, h->tex_new, h->texels, h->decode_us / 1000.0, h->hash_us / 1000.0,
@@ -778,7 +789,15 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     static u32 keys_before;
     if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) /* tap the touch screen: save the frame */
         gs_c3d_screenshot();
+    if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L) &&
+        (keys_before & (KEY_SELECT | KEY_L)) != (KEY_SELECT | KEY_L)) { /* test switch: cycle the models */
+        static const char *const what[3] = {"all drawn", "board and monster models hidden", "all 3D models hidden"};
+        vu1_hle_models = (vu1_hle_models + 1) % 3;
+        printf("[frame %5d] models: %s\n", f, what[vu1_hle_models]);
+    }
     keys_before = keys;
+    if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L)) /* not passed to the game */
+        keys &= ~(u32)(KEY_SELECT | KEY_L);
     int fast = (keys & (KEY_SELECT | KEY_R)) == (KEY_SELECT | KEY_R);
     if (fast) /* the fast-forward combination is not passed to the game */
         keys &= ~(u32)(KEY_SELECT | KEY_R);
@@ -1179,6 +1198,8 @@ static int run(int argc, char **argv)
         gs_upload_defer = 0;
     if (getenv("DOTR_NO_UNREAD")) /* compare: checksum every upload's source again */
         gs_upload_unread_ok = 0;
+    if (getenv("DOTR_MODELS")) /* the SELECT+L test switch: 1 no board or monster models, 2 no models */
+        vu1_hle_models = atoi(getenv("DOTR_MODELS"));
     if (getenv("DOTR_SKIP_WORK")) /* 0: skipped frames do the vertex and CLUT work too */
         gs_skip_work = atoi(getenv("DOTR_SKIP_WORK"));
     if (getenv("DOTR_VU1_HLE")) { /* the 3DS's VU1 path (needs --gpu-sim to draw anything) */
@@ -1448,7 +1469,7 @@ int main(int argc, char **argv)
     printf("\x1b[32mspeed: measuring...\x1b[0m\n"
            "\x1b[33mDotR 3DS\x1b[0m A=cross B=circle X=tri Y=sq\n"
            "L/R=L1/R1 ZL/ZR=L2/R2 \x1b[33mL+R+START\x1b[0m quit\n"
-           "\x1b[33mSELECT+R\x1b[0m fast-forward, tap: screenshot\n"
+           "\x1b[33mSEL+R\x1b[0m fast \x1b[33mSEL+L\x1b[0m models tap: screenshot\n"
            "hold at launch: L duel R bench Y 1-core\n"
            "----------------------------------------");
     bottom = header;
