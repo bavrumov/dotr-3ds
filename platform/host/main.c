@@ -1508,6 +1508,7 @@ static void wd_stop(void)
 
 int main(int argc, char **argv)
 {
+    unsigned fpscr_was = fpu_runfast();
     /* (framebuffers stay in linear memory: an app may not write VRAM, and the bottom screen's
      * console draws into its framebuffer with the CPU) */
     gfxInitDefault();
@@ -1550,6 +1551,7 @@ int main(int argc, char **argv)
            new3ds ? "New 3DS" : "Old 3DS", (unsigned long)(envGetHeapSize() / 1024),
            (unsigned long)(envGetLinearHeapSize() / 1024),
            (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
+    printf("[host] FPSCR was %08x; RunFast (flush-to-zero, default NaN) on\n", fpscr_was);
     wd_start();
     prof_start();
     dotr_mc_dir = DOTR_SD_DIR "/mc0"; /* memory card port 0 */

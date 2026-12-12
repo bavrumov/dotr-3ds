@@ -2007,7 +2007,9 @@ static void gs_mesh(const struct vu1_mesh *m)
         r.prim = bits(m->tag_lo, 47, 11);
         vcount = 0;
     }
+    WD("vu1 attr");
     uint64_t attr = prim_attr();
+    WD("vu1 decode");
     if (gs_draw && gs_hw_mesh) {
         WD("mesh build");
         gs_hw_mesh(m, &r.c[bits(attr, 9, 1)], attr);

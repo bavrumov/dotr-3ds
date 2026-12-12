@@ -260,6 +260,9 @@ static void *thread_main(void *arg)
 #endif
 {
     (void)arg;
+#ifdef __3DS__
+    fpu_runfast();
+#endif
     if (init_fn)
         init_fn();
     for (;;) {
@@ -527,6 +530,7 @@ static Thread game_thread;
 static void game_main(void *arg)
 {
     (void)arg;
+    fpu_runfast();
     game_result = game_fn();
     game_finish();
 }

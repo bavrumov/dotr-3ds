@@ -2,6 +2,8 @@
  * microcode it stands for; tools/vu_disasm.py on the micro memory shows the originals. */
 #include "vu1_hle.h"
 #include "vu1.h"
+#define WD_RENDER
+#include "watchdog.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -176,7 +178,9 @@ static void run_030(uint32_t a, void (*draw)(const struct vu1_mesh *))
         uint32_t blk = h[3] & 0xffff;
         a++;
         if (skin) {
+            WD("vu1 skin");
             a = skinned(&m, a);
+            WD("vu1 decode");
         } else {
             if (blk != 0x7fff)
                 load_block(blk, 1);

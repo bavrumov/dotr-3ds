@@ -32,4 +32,17 @@ extern volatile uint64_t gs_thread_busy_us;
 uint64_t gs_thread_wait_us(void);
 uint64_t gs_thread_copy_us(void);
 
+#ifdef __3DS__
+/* VFP RunFast for the calling thread: flush-to-zero (FPSCR bit 24) and default NaN (bit 25). The
+ * ARM11's VFP hands any denormal operand or result to slow support code otherwise; the PS2's
+ * floats have no denormals, so flushing them is also what the game expects. Returns the old FPSCR. */
+static inline unsigned fpu_runfast(void)
+{
+    unsigned v;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(v));
+    __asm__ volatile("vmsr fpscr, %0" ::"r"(v | (1u << 24) | (1u << 25)));
+    return v;
+}
+#endif
+
 #endif
