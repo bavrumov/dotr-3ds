@@ -455,8 +455,10 @@ static void queue_shot(void)
 {
     shot_wanted = 0;
     shot_buf = linearAlloc(240 * 400 * 4);
-    if (!shot_buf)
+    if (!shot_buf) {
+        printf("[gpu] screenshot failed: no 375 KB of linear memory free\n");
         return;
+    }
     C3D_SyncDisplayTransfer((u32 *)target->frameBuf.colorBuf, GX_BUFFER_DIM(240, 400), shot_buf,
                             GX_BUFFER_DIM(240, 400),
                             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
@@ -469,12 +471,23 @@ static void write_shot(void)
 {
     GSPGPU_InvalidateDataCache(shot_buf, 240 * 400 * 4);
     char name[64];
-    snprintf(name, sizeof name, "sdmc:/3ds/dotr/shot_%03d.rgba", shot_no++);
-    FILE *f = fopen(name, "wb");
-    if (f) {
-        fwrite(shot_buf, 4, 240 * 400, f);
+    FILE *f;
+    for (;;) { /* the first unused number: earlier runs' screenshots are kept */
+        snprintf(name, sizeof name, "sdmc:/3ds/dotr/shot_%03d.rgba", shot_no++);
+        f = fopen(name, "rb");
+        if (!f || shot_no > 999)
+            break;
         fclose(f);
-        printf("[gpu] screenshot %s\n", name);
+    }
+    if (f)
+        fclose(f);
+    f = fopen(name, "wb");
+    if (f) {
+        size_t ok = fwrite(shot_buf, 4, 240 * 400, f);
+        fclose(f);
+        printf("[gpu] screenshot %s%s\n", name, ok == 240 * 400 ? "" : " (write failed)");
+    } else {
+        printf("[gpu] screenshot failed: cannot create %s\n", name);
     }
     linearFree(shot_buf);
     shot_buf = NULL;

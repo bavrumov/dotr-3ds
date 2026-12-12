@@ -323,11 +323,6 @@ static void gs_report(void)
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
                vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
         {
-            extern unsigned long long gs_hw_mc_hit, gs_hw_mc_miss, gs_hw_mc_unknown, gs_hw_mc_dirty, gs_hw_mc_resets;
-            unsigned long long t = gs_hw_mc_hit + gs_hw_mc_miss + gs_hw_mc_unknown;
-            printf("[gpu] model cache: %llu batches, reused %.1f%%, rebuilt %.1f%% (%llu as their source was written), source unknown %.1f%%; store full %llu times\n", t,
-                   t ? 100.0 * gs_hw_mc_hit / t : 0.0, t ? 100.0 * gs_hw_mc_miss / t : 0.0, gs_hw_mc_dirty,
-                   t ? 100.0 * gs_hw_mc_unknown / t : 0.0, gs_hw_mc_resets);
             extern unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
             printf("[gpu] skinned (bone-animated) batches %llu, vertices %llu (%.0f a frame), bones per vertex %.2f\n",
                    vu1_hle_skin_batches, vu1_hle_skin_verts, (double)vu1_hle_skin_verts / n,
@@ -787,8 +782,10 @@ u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
     u32 keys = hidKeysHeld() | keys_latch;
     keys_latch = 0;
     static u32 keys_before;
-    if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) /* tap the touch screen: save the frame */
+    if (gpu_on && (keys & ~keys_before & KEY_TOUCH)) { /* tap the touch screen: save the frame */
+        printf("[frame %5d] screenshot requested\n", f);
         gs_c3d_screenshot();
+    }
     if ((keys & (KEY_SELECT | KEY_L)) == (KEY_SELECT | KEY_L) &&
         (keys_before & (KEY_SELECT | KEY_L)) != (KEY_SELECT | KEY_L)) { /* test switch: cycle the models */
         static const char *const what[3] = {"all drawn", "board and monster models hidden", "all 3D models hidden"};

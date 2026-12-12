@@ -13,7 +13,6 @@
  * vertices and textures, so blending and the alpha test see 1.0 where the GS does. */
 #include "gs_gpu.h"
 #include "gs_hw.h"
-#include "segmem.h"
 #include "vu1.h"
 #include "vu1_hle.h"
 #define WD_RENDER
@@ -870,122 +869,6 @@ static void mesh_flush(void)
 }
 unsigned gs_hw_mesh_clipped; /* triangles cut at the near plane (Z = the buffer's maximum) */
 
-/* The model cache: a rigid batch's vertices, converted, with their bounding box, kept while the
- * main RAM they were unpacked from stays unwritten (99% of batches repeat between drawn frames).
- * A batch is known by where its three quadwords a vertex came from: one UNPACK each, normally
- * the same one (ST, normal, position interleaved). */
-#define MC_SLOTS 8192 /* four ways a set */
-#define MC_WAYS 4
-#define MC_VERTS (36 * 1024)
-struct mc_key {
-    const uint8_t *src; /* lane 0 (ST) */
-    uint32_t bytes, fmt;
-    int32_t d1, d2; /* lanes 1 (normal) and 2 (position) relative to it */
-    int32_t n;
-};
-static struct mc_ent {
-    struct mc_key k;
-    uint32_t epoch, off, used;
-    float lo[3], hi[3];
-} *mc;
-static struct gpu_mesh_vertex *mc_v;
-static uint32_t mc_used;
-static int mc_on = -1;
-unsigned long long gs_hw_mc_hit, gs_hw_mc_miss, gs_hw_mc_unknown, gs_hw_mc_dirty, gs_hw_mc_resets;
-
-/* The batch's key and the main RAM span its lanes came from; 0 if not from plain UNPACKs. */
-static int mc_key_of(const struct vu1_mesh *m, struct mc_key *k, const uint8_t **lo, uint32_t *bytes)
-{
-    struct gs_vu_src l[3];
-    for (int i = 0; i < 3; i++)
-        if (!gs_vu_lane(m->vaddr + (uint32_t)i, m->n, &l[i]))
-            return 0;
-    if (l[1].bytes != l[0].bytes || l[2].bytes != l[0].bytes || l[1].fmt != l[0].fmt || l[2].fmt != l[0].fmt)
-        return 0;
-    memset(k, 0, sizeof *k);
-    k->src = l[0].src;
-    k->bytes = l[0].bytes;
-    k->fmt = l[0].fmt;
-    k->d1 = (int32_t)(l[1].src - l[0].src);
-    k->d2 = (int32_t)(l[2].src - l[0].src);
-    k->n = m->n;
-    const uint8_t *a = l[0].src, *b = l[0].src + l[0].bytes;
-    for (int i = 1; i < 3; i++) {
-        if (l[i].src < a)
-            a = l[i].src;
-        if (l[i].src + l[i].bytes > b)
-            b = l[i].src + l[i].bytes;
-    }
-    *lo = a;
-    *bytes = (uint32_t)(b - a);
-    return 1;
-}
-
-static struct mc_ent *mc_find(const struct vu1_mesh *m, struct mc_key *k, const uint8_t **src, uint32_t *bytes,
-                              int *hit)
-{
-    *hit = 0;
-    if (mc_on < 0) {
-        mc_on = !getenv("DOTR_MESH_CACHE") || atoi(getenv("DOTR_MESH_CACHE"));
-        if (mc_on) {
-            mc = calloc(MC_SLOTS, sizeof *mc);
-            mc_v = malloc(MC_VERTS * sizeof *mc_v);
-            if (!mc || !mc_v) {
-                printf("[gpu] model cache: not enough memory, off\n");
-                mc_on = 0;
-            } else {
-                printf("[gpu] model cache: %u KB\n",
-                       (unsigned)((MC_SLOTS * sizeof *mc + MC_VERTS * sizeof *mc_v) / 1024));
-            }
-        }
-    }
-    if (!mc_on)
-        return NULL;
-    if (!mc_key_of(m, k, src, bytes)) {
-        gs_hw_mc_unknown++;
-        return NULL;
-    }
-    uint64_t h = ((uint64_t)(uintptr_t)k->src ^ (uint64_t)k->n << 40) * 0x9e3779b97f4a7c15ull;
-    struct mc_ent *set = &mc[(h >> 40) & (MC_SLOTS - MC_WAYS)], *old = set;
-    for (int w = 0; w < MC_WAYS; w++) {
-        struct mc_ent *e = &set[w];
-        if (!memcmp(&e->k, k, sizeof *k) && e->off + (uint32_t)k->n <= mc_used) {
-            int ok = gs_src_unwritten(*src, *bytes, e->epoch);
-            gs_hw_mc_miss += !ok;
-            gs_hw_mc_dirty += !ok;
-            gs_hw_mc_hit += ok;
-            *hit = ok;
-            e->used = frame_no;
-            return e; /* rebuilt in place if its source was written */
-        }
-        if (e->used < old->used)
-            old = e;
-    }
-    gs_hw_mc_miss++;
-    return old; /* the way used longest ago */
-}
-
-static void mc_store(struct mc_ent *e, const struct mc_key *k, const struct gpu_mesh_vertex *o, const float lo[3],
-                     const float hi[3], uint32_t epoch)
-{
-    int n = k->n;
-    if (memcmp(&e->k, k, sizeof *k) || e->off + (uint32_t)n > mc_used) { /* new: room at the end */
-        if (mc_used + (uint32_t)n > MC_VERTS) { /* full: start over */
-            gs_hw_mc_resets++;
-            mc_used = 0;
-            memset(mc, 0, MC_SLOTS * sizeof *mc);
-        }
-        e->k = *k;
-        e->off = mc_used;
-        mc_used += (uint32_t)n;
-    } /* else the same batch, its source written since: rebuilt where it was */
-    e->epoch = epoch;
-    e->used = frame_no;
-    memcpy(e->lo, lo, sizeof e->lo);
-    memcpy(e->hi, hi, sizeof e->hi);
-    memcpy(&mc_v[e->off], o, (size_t)n * sizeof *o);
-}
-
 static float dot4(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
 
 /* All four coordinates finite (NaN and infinity fail x - x == 0). */
@@ -1221,21 +1104,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
          * the planes tested at the corners of its bounding box (w = 1): inside them all, every
          * vertex is */
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-        struct mc_key key;
-        const uint8_t *src = NULL;
-        uint32_t src_bytes = 0;
-        int hit;
-        uint32_t epoch = gs_dirty_epoch_now(); /* before the reads: a write after them is newer */
-        WD("mesh cache");
-        struct mc_ent *e = mc_find(m, &key, &src, &src_bytes, &hit);
-        if (!hit)
-            WD("mesh verts");
-        if (hit) {
-            memcpy(o, &mc_v[e->off], (size_t)m->n * sizeof *o);
-            memcpy(lo, e->lo, sizeof lo);
-            memcpy(hi, e->hi, sizeof hi);
-        }
-        for (int i = 0; i < m->n && !hit; i++) {
+        for (int i = 0; i < m->n; i++) {
             uint32_t a = m->vaddr + 3u * (uint32_t)i;
             const int32_t *q0 = (const int32_t *)(vu1_mem + ((a & 0x3ffu) << 4));
             const int32_t *q1 = (const int32_t *)(vu1_mem + (((a + 1) & 0x3ffu) << 4));
@@ -1256,10 +1125,6 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
             }
             v->p[3] = 1.0f;
         }
-        /* kept only if its source is not written frame after frame (per-frame buffers are new
-         * every time, and would push out the models) */
-        if (e && !hit && m->n <= MC_VERTS && epoch > 2 && gs_src_unwritten(src, src_bytes, epoch - 2))
-            mc_store(e, &key, o, lo, hi, epoch);
         for (int k = 0; k < 8 && inside; k++) {
             float c4[4] = {k & 1 ? hi[0] : lo[0], k & 2 ? hi[1] : lo[1], k & 4 ? hi[2] : lo[2], 1.0f};
             float cx = dot4(u.pos[0], c4), cy = dot4(u.pos[1], c4), cw = dot4(u.pos[3], c4);
