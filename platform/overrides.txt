@@ -5,3 +5,16 @@ RhModel_Draw
 RhGeom_CreateCameraMatrix2
 Main_Draw
 Ta_ManageDestroyEffect
+SzSound_Init
+SzSound_Term
+SzSound_IsStandby
+SzSound_VSync
+SzSound_SetOutput
+SzSound_TransferSEGrp
+SzSound_IsPlaySE
+SzSound_PlaySE
+SzSound_StereoPlaySE
+SzSound_StopSE
+SzSound_PlayBGM
+SzSound_IsLoadingBGM
+SzSound_StopBGM

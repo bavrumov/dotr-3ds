@@ -144,7 +144,7 @@ WASM_RT_SRC := ${DOTR_WASM_RT_SRC}
 ")
 
 add_executable(dotr-headless
-    platform/host/main.c platform/host/iso.c platform/host/segmem.c platform/host/gs.c
+    platform/host/main.c platform/host/iso.c platform/host/sound.c platform/host/segmem.c platform/host/gs.c
     platform/host/gs_hw.c platform/host/gs_thread.c platform/host/gs_sim.c platform/host/memcard.c platform/host/vu1.c platform/host/vu1_hle.c
     ${_w2c_c}
     ${DOTR_WASM_RT_SRC}/wasm-rt-impl.c)

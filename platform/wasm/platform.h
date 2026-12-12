@@ -27,6 +27,12 @@ DOTR_IMPORT(host_disc_read) int host_disc_read(uint32_t sector, uint32_t offset,
  * >= 0 success, -4 no such entry (or mkdir: exists), -5 access denied. */
 DOTR_IMPORT(host_mc) int host_mc(int op, int port, uint32_t a, int b, int c, int d);
 DOTR_IMPORT(host_exit) void host_exit(int code);
+/* Sound (platform/host/sound.c): op HOST_SND_BGM (a song id, b 0 prepare / 1 play),
+ * HOST_SND_BGM_STOP (a: fade length, 256 a second; 0 at once), HOST_SND_SE_BANK (a bank 0-3, b its
+ * group id), HOST_SND_SE_PLAY (a bank, b effect number, c pan: -1 centre, 0 left, 1 right),
+ * HOST_SND_SE_STOP (a bank, b effect number or -1 for all). */
+enum { HOST_SND_BGM = 1, HOST_SND_BGM_STOP, HOST_SND_SE_BANK, HOST_SND_SE_PLAY, HOST_SND_SE_STOP };
+DOTR_IMPORT(host_snd) int host_snd(int op, int a, int b, int c);
 /* Marks the end of a game frame (frame -1 marks the start of the first one); the host times the
  * frames and reports the distribution at exit. Returns non-zero when the user asked to stop. */
 DOTR_IMPORT(host_frame) int host_frame(int frame, int mode);

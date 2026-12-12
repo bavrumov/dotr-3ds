@@ -11,6 +11,7 @@
 #include "vu1_hle.h"
 #include "gs_gpu.h"
 #include "iso.h"
+#include "sound.h"
 #include "memcard.h"
 #include "segmem.h"
 #include "watchdog.h"
@@ -724,9 +725,16 @@ static void render_set_draw(int draw, int trace)
     gs_trace = trace;
 }
 
+u32 w2c_env_host_snd(struct w2c_env *env, u32 op, u32 a, u32 b, u32 c)
+{
+    (void)env;
+    return (u32)snd_cmd((int)op, (int)a, (int)b, (int)c);
+}
+
 u32 w2c_env_host_frame(struct w2c_env *env, u32 frame, u32 mode)
 {
     (void)env;
+    snd_frame();
     u64 now = host_us();
     int f = (int)frame;
     WD("host_frame");
@@ -1259,6 +1267,7 @@ static int run(int argc, char **argv)
         die("no disc image: pass --iso PATH");
     if (!iso_open(iso))
         die("cannot open the disc image as ISO9660");
+    snd_init(iso);
 
     dotr_segmem_init(); /* before instantiation, which copies the module's data in */
     gs_init();
@@ -1339,6 +1348,7 @@ static int run(int argc, char **argv)
     game_args.ai0 = ai0, game_args.ai1 = ai1, game_args.deck0 = deck0, game_args.deck1 = deck1;
     int result = gs_thread_run_game(run_game);
     gs_thread_stop();
+    snd_exit();
 #ifndef __3DS__
     mac_prof_stop();
 #endif
