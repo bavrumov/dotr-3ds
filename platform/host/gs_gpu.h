@@ -99,6 +99,7 @@ struct gs_hw_stats {
     unsigned restarts; /* vertex buffers full mid-frame: GPU synced and the buffers started over */
     unsigned rt_draws, rt_reads, rt_switches; /* draws into off-screen targets, draws sampling them, target changes */
     unsigned meshes, mesh_verts, mesh_other; /* 3D mesh draws, their vertices, meshes not drawn (kind) */
+    unsigned mesh_state_reused; /* VU1 batches that reused the previous batch's state (hw_mesh) */
     unsigned mesh_bad; /* mesh triangles dropped for a non-finite position (they can wedge the PICA) */
     unsigned tex_hits, tex_rehash, tex_new, tex_evict, tex_fail, texels;
     unsigned tex_live, tex_bytes, frame_tex_max; /* bytes; most drawn with in one frame */

@@ -36,6 +36,10 @@ static uint32_t vram[1 << 20];
 const uint32_t *gs_vram_words = vram;
 uint32_t gs_page_gen[512];
 uint32_t gs_clut_gen;
+/* Bumped whenever something a drawn batch's state may depend on changes: a GS register other
+ * than the vertex ones takes a new value, GS memory or the CLUT changes, or a primitive is drawn
+ * (gs_hw.c reuses a VU1 batch's state while it stays the same). */
+uint32_t gs_state_gen;
 void (*gs_hw_mesh)(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr);
 void (*gs_hw_prim)(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                    const struct ctx *cx, uint64_t attr);
@@ -238,7 +242,7 @@ static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
         old = VRAM16[n];
         VRAM16[n] = (uint16_t)v;
         if (old != (uint16_t)v)
-            gs_page_gen[n >> 12]++;
+            (gs_page_gen[n >> 12]++, gs_state_gen++);
         return;
     }
     case PSMT8: {
@@ -246,7 +250,7 @@ static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
         old = VRAM8[n];
         VRAM8[n] = (uint8_t)v;
         if (old != (uint8_t)v)
-            gs_page_gen[n >> 13]++;
+            (gs_page_gen[n >> 13]++, gs_state_gen++);
         return;
     }
     case PSMT4: {
@@ -255,7 +259,7 @@ static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
         old = *b;
         *b = (n & 1) ? (uint8_t)((*b & 0x0f) | (v << 4)) : (uint8_t)((*b & 0xf0) | (v & 15));
         if (old != *b)
-            gs_page_gen[n >> 14]++;
+            (gs_page_gen[n >> 14]++, gs_state_gen++);
         return;
     }
     case PSMT8H: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = (*w & 0x00ffffff) | (v << 24); break;
@@ -264,7 +268,7 @@ static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
     default: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = v; break;
     }
     if (old != *w)
-        gs_page_gen[i >> 11]++;
+        (gs_page_gen[i >> 11]++, gs_state_gen++);
 }
 
 static int psm_bits(uint32_t psm)
@@ -396,8 +400,10 @@ static void load_clut_now(uint64_t tex0)
             clut16[idx] = c;
         }
     }
-    if (changed)
+    if (changed) {
         gs_clut_gen++;
+        gs_state_gen++;
+    }
     WD(was);
 }
 
@@ -444,7 +450,7 @@ static void trx_ct32(const uint32_t *q, int words)
                 if (diff) {
                     w[0] = q[0], w[1] = q[1], w[4] = q[2], w[5] = q[3];
                     w[8] = q[4], w[9] = q[5], w[12] = q[6], w[13] = q[7];
-                    gs_page_gen[(base >> 11) & 511]++;
+                    (gs_page_gen[(base >> 11) & 511]++, gs_state_gen++);
                 }
                 q += 8;
                 words -= 8;
@@ -474,7 +480,7 @@ static void trx_ct32(const uint32_t *q, int words)
             *w = q[i];
         }
         if (diff)
-            gs_page_gen[(base >> 11) & 511]++;
+            (gs_page_gen[(base >> 11) & 511]++, gs_state_gen++);
         q += run;
         words -= run;
         trx.x += (uint32_t)run;
@@ -508,7 +514,7 @@ static void trx_ct32(const uint32_t *q, int words)
             STORE                                                                                  \
         }                                                                                          \
         if (dirty)                                                                                 \
-            gs_page_gen[page]++;                                                                   \
+            (gs_page_gen[page]++, gs_state_gen++);                                                                   \
         trx.x += len;                                                                              \
         if (trx.x >= trx.w) {                                                                      \
             trx.x = 0;                                                                             \
@@ -919,7 +925,7 @@ static void pend_need_block(unsigned b, int known_ok)
     unsigned k = pendk[b], own = owner_r[pg], ownk = owner_k[pg];
     pend_drop(b);
     if (block_write(r, b, r->x0 + (k & 255) * r->bwb, r->y0 + (k >> 8) * r->bhb))
-        gs_page_gen[pg]++;
+        (gs_page_gen[pg]++, gs_state_gen++);
     owner_keep(pg, own, ownk);
 }
 
@@ -940,7 +946,7 @@ static void page_need_all(unsigned pg)
         for (unsigned sl = 0; sl < 32; sl++)
             dirty |= block_write(r, pg * 32 + sl, x0 + slot_x[t][sl] * r->bwb, y0 + slot_y[t][sl] * r->bhb);
         if (dirty)
-            gs_page_gen[pg]++;
+            (gs_page_gen[pg]++, gs_state_gen++);
         owner_keep(pg, own, ownk);
         return;
     }
@@ -1046,7 +1052,7 @@ static int trx_defer(const uint32_t *q, uint32_t h1, uint32_t h2)
                 pcnt[pg] = 32;
                 npend += 32;
                 r->refs += 32;
-                gs_page_gen[pg]++;
+                (gs_page_gen[pg]++, gs_state_gen++);
                 owner_r[pg] = (uint16_t)(ri + 1);
                 owner_k[pg] = (uint16_t)pk;
                 gs_hw_page_id(pg, prec_id(r, pk));
@@ -1066,7 +1072,7 @@ static int trx_defer(const uint32_t *q, uint32_t h1, uint32_t h2)
             npend++;
             r->refs++;
             owner_r[pg] = 0;
-            gs_page_gen[pg]++;
+            (gs_page_gen[pg]++, gs_state_gen++);
         }
     return 1;
 }
@@ -1751,6 +1757,11 @@ static void vertex_kick(int draw)
 
 static void gs_write(uint32_t reg, uint64_t v)
 {
+    static uint64_t last[0x60];
+    if (reg >= 0x06 && reg < 0x60 && reg != 0x0c && reg != 0x0d && last[reg] != v) {
+        last[reg] = v;
+        gs_state_gen++;
+    }
     switch (reg) {
     case 0x00: r.prim = v; vcount = 0; break;
     case 0x01: r.rgbaq = v; break;

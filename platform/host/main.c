@@ -358,6 +358,7 @@ static void gs_report(void)
                "%u not decoded; %u triangles non-finite, %u clipped\n",
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
                vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
+        printf("[gpu] VU1 batches that reused the previous batch's state: %u\n", h->mesh_state_reused);
         {
             extern unsigned long long gs_wr_stat[2][4][2];
             static const char *why[3] = {"partial/odd transfer", "not deferrable", "deferred page written out"};

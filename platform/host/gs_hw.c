@@ -703,6 +703,7 @@ static void mesh_flush(void);
 static void hw_prim(int kind, const struct vtx *a, const struct vtx *b, const struct vtx *c,
                     const struct ctx *cx, uint64_t attr)
 {
+    gs_state_gen++; /* a drawn primitive may change what a next batch's state depends on */
     struct gpu_state st;
     if (!map_state(cx, attr, &st))
         return;
@@ -855,6 +856,7 @@ static struct gpu_mesh_vertex *mvb;
  * (strips through two repeated vertices, which make empty triangles). */
 static struct {
     int on, prim, first;
+    uint32_t state_id; /* hw_mesh's id of the state, 0 when it has none */
     struct gpu_state st;
     struct gpu_mesh_unif u;
 } pend;
@@ -983,48 +985,30 @@ static int mesh_clip(const struct gpu_mesh_vertex *v, int n, int kind, float pl[
     return out;
 }
 
-/* A VU1 batch (vu1_hle.c): the GS state its GIF tag draws with, the texture window its
- * coordinates span, and the shader constants that take its vertices to the top screen. */
-static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
+/* The GS state, texture window and shader constants of a batch (hw_mesh). Returns 0 when the batch
+ * is not drawn (its state does not map, it samples a render target, or its texture is missing).
+ * *cacheable: none of it depends on the batch's own vertices (the texture window is the whole
+ * texture), so a next batch with the same inputs may reuse it. */
+static int mesh_state(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr, struct gpu_state *pst,
+                      struct gpu_mesh_unif *pu, int *cacheable)
 {
-    int kind = bits(attr, 0, 3);
-    if (kind < 3 || kind > 5 || bits(attr, 8, 1) || !be->mesh_draw) { /* not a triangle kind, or UV */
-        gs_hw_stats.mesh_other++;
-        return;
-    }
-    if (m->n < 3)
-        return;
     struct gpu_state st;
-    static int mlog = -1;
-    if (mlog < 0)
-        mlog = getenv("GS_HW_MESHLOG") != NULL; /* debug: one line per mesh */
-    static int mskip = -1;
-    if (mskip < 0)
-        mskip = getenv("GS_HW_MESHSKIP") ? atoi(getenv("GS_HW_MESHSKIP")) : 0; /* debug: 1 drop 0x30, 2 drop 0x1a4 */
-    if (mskip && (mskip == 2) == m->has_near)
-        return;
-    if (mlog) {
-        vu1_hle_fill(m);
-        struct vu1_hle_out v0;
-        vu1_hle_vertex(m, 0, &v0);
-        printf("[mesh] f%u kind %d n %d attr %03x frame %llx zbuf %llx test %llx v0 %d,%d z %u w %g near %d\n", frame_no,
-               kind, m->n, (unsigned)attr, (unsigned long long)cx->frame, (unsigned long long)cx->zbuf,
-               (unsigned long long)cx->test, (int)(v0.x - (int)bits(cx->xyoffset, 0, 16)) / 16,
-               (int)(v0.y - (int)bits(cx->xyoffset, 32, 16)) / 16, (unsigned)v0.z, 1.0 / v0.q, m->has_near);
-    }
+    struct gpu_mesh_unif u;
+    *cacheable = 1;
     if (!map_state(cx, attr, &st))
-        return;
+        return 0;
     if (map_rt_tex) { /* a mesh sampling a render target: not translated */
         gs_hw_stats.rtt_skipped++;
-        return;
+        return 0;
     }
-    struct gpu_mesh_unif u;
     memset(&u, 0, sizeof u);
     if (st.comb != GPU_COMB_COLOR) {
         uint32_t tw = 1u << bits(cx->tex0, 26, 4), th = 1u << bits(cx->tex0, 30, 4);
         float ulo = 1e30f, uhi = -1e30f, vlo = 1e30f, vhi = -1e30f;
-        if (tw * th > 512u * 512u) /* the window comes from the coordinates */
+        if (tw * th > 512u * 512u) { /* the window comes from the coordinates */
             vu1_hle_fill(m);
+            *cacheable = 0;
+        }
         for (int i = 0; i < m->n && tw * th > 512u * 512u; i++) {
             float su = m->st[i][0] * (float)tw, tv = m->st[i][1] * (float)th;
             ulo = fminf(ulo, su); uhi = fmaxf(uhi, su);
@@ -1045,7 +1029,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         st.tex = tex_lookup(cx->tex0, &wn);
         WD("mesh build");
         if (!st.tex)
-            return;
+            return 0;
         if (wn.w != tw)
             st.wrap_s = 0;
         if (wn.h != th)
@@ -1056,8 +1040,6 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         u.tex[2] = -fth / (float)wn.h; /* flipped, as gs.v.pica flips t */
         u.tex[3] = 1.0f + (float)wn.y / (float)wn.h;
     }
-    if (st.zwrite) /* its Z is not known here */
-        zmax_written = 0xffffffffu;
     WD("mesh setup");
 
     /* rows of the batch's matrix: GS window x, y (pixels, offset included), Z, and w */
@@ -1087,6 +1069,107 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     u.misc[0] = 1.0f / (zpsm == 0x30 ? 32.0f : zpsm == 0x31 ? 24.0f : 16.0f);
     u.misc[1] = (float)dbl(m->alpha) / 255.0f;
     u.misc[2] = 1.0f / 255.0f;
+    *pst = st;
+    *pu = u;
+    return 1;
+}
+
+/* A VU1 batch (vu1_hle.c): the GS state its GIF tag draws with, the texture window its
+ * coordinates span, and the shader constants that take its vertices to the top screen. */
+static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t attr)
+{
+    int kind = bits(attr, 0, 3);
+    if (kind < 3 || kind > 5 || bits(attr, 8, 1) || !be->mesh_draw) { /* not a triangle kind, or UV */
+        gs_hw_stats.mesh_other++;
+        return;
+    }
+    if (m->n < 3)
+        return;
+    struct gpu_state st;
+    static int mlog = -1;
+    if (mlog < 0)
+        mlog = getenv("GS_HW_MESHLOG") != NULL; /* debug: one line per mesh */
+    static int mskip = -1;
+    if (mskip < 0)
+        mskip = getenv("GS_HW_MESHSKIP") ? atoi(getenv("GS_HW_MESHSKIP")) : 0; /* debug: 1 drop 0x30, 2 drop 0x1a4 */
+    if (mskip && (mskip == 2) == m->has_near)
+        return;
+    if (mlog) {
+        vu1_hle_fill(m);
+        struct vu1_hle_out v0;
+        vu1_hle_vertex(m, 0, &v0);
+        printf("[mesh] f%u kind %d n %d attr %03x frame %llx zbuf %llx test %llx v0 %d,%d z %u w %g near %d\n", frame_no,
+               kind, m->n, (unsigned)attr, (unsigned long long)cx->frame, (unsigned long long)cx->zbuf,
+               (unsigned long long)cx->test, (int)(v0.x - (int)bits(cx->xyoffset, 0, 16)) / 16,
+               (int)(v0.y - (int)bits(cx->xyoffset, 32, 16)) / 16, (unsigned)v0.z, 1.0 / v0.q, m->has_near);
+    }
+    struct gpu_mesh_unif u;
+    /* Consecutive batches of a model mostly share everything here: reuse it while no GS register,
+     * GS memory or CLUT changed (gs_state_gen) and the batch's matrices and constants are the same. */
+    static struct {
+        int valid, ok;
+        uint32_t gen;
+        uint64_t attr;
+        struct ctx cx;
+        float key[44];
+        int alpha, has_near;
+        struct gpu_state st;
+        struct gpu_mesh_unif u;
+        float pl[MESH_PLANES][4];
+        int npl;
+        uint32_t id;
+    } hc;
+    static uint32_t next_id;
+    uint32_t state_id = 0; /* nonzero: the same state as every batch with this id (no compare needed) */
+    float pl[MESH_PLANES][4];
+    int npl;
+    float key[44];
+    memcpy(key, m->m, 64);
+    memcpy(key + 16, m->lc, 48);
+    memcpy(key + 28, m->a, 12);
+    memcpy(key + 31, m->b, 12);
+    memcpy(key + 34, m->amb, 12);
+    memcpy(key + 37, m->cmax, 12);
+    memcpy(key + 40, m->near, 16);
+    if (hc.valid && hc.gen == gs_state_gen && hc.attr == attr && hc.alpha == m->alpha && hc.has_near == m->has_near &&
+        !memcmp(&hc.cx, cx, sizeof *cx) && !memcmp(hc.key, key, sizeof key)) {
+        gs_hw_stats.mesh_state_reused++;
+        if (!hc.ok)
+            return;
+        st = hc.st;
+        u = hc.u;
+        memcpy(pl, hc.pl, sizeof pl);
+        npl = hc.npl;
+        state_id = hc.id;
+    } else {
+        int cacheable;
+        int ok = mesh_state(m, cx, attr, &st, &u, &cacheable);
+        hc.valid = cacheable;
+        if (cacheable) {
+            hc.ok = ok;
+            hc.gen = gs_state_gen;
+            hc.attr = attr;
+            hc.cx = *cx;
+            memcpy(hc.key, key, sizeof key);
+            hc.alpha = m->alpha;
+            hc.has_near = m->has_near;
+            if (ok) {
+                hc.st = st;
+                hc.u = u;
+            }
+        }
+        if (!ok)
+            return;
+        npl = mesh_planes(&u, m->has_near ? m->near : NULL, pl);
+        if (cacheable) {
+            memcpy(hc.pl, pl, sizeof pl);
+            hc.npl = npl;
+            hc.id = state_id = ++next_id ? next_id : ++next_id;
+        }
+    }
+    if (st.zwrite) /* its Z is not known here */
+        zmax_written = 0xffffffffu;
+    WD("mesh setup");
 
     if (mvb && mvn + m->n + 2 > mcap)
         restart_buffers();
@@ -1097,8 +1180,6 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     WD("mesh verts");
     struct gpu_mesh_vertex *o = &mvb[mvn + 2]; /* room for the joining vertices */
     int inside = 1, count = m->n, prim = kind == 3 ? GPU_PRIM_TRIANGLES : kind == 4 ? GPU_PRIM_STRIP : GPU_PRIM_FAN;
-    float pl[MESH_PLANES][4];
-    int npl = mesh_planes(&u, m->has_near ? m->near : NULL, pl);
     if (m->lazy) {
         /* rigid batch: integers straight from VU memory (ST ITOF12, normal, position ITOF0), and
          * the planes tested at the corners of its bounding box (w = 1): inside them all, every
@@ -1174,8 +1255,8 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
     }
     batch_first = vn;
     memset(&cur, 0xff, sizeof cur);
-    if (pend.on && pend.prim == prim && prim != GPU_PRIM_FAN && !memcmp(&pend.st, &st, sizeof st) &&
-        !memcmp(&pend.u, &u, sizeof u)) {
+    if (pend.on && pend.prim == prim && prim != GPU_PRIM_FAN &&
+        ((state_id && pend.state_id == state_id) || (!memcmp(&pend.st, &st, sizeof st) && !memcmp(&pend.u, &u, sizeof u)))) {
         if (prim == GPU_PRIM_STRIP) {
             mvb[mvn] = mvb[mvn - 1];
             mvb[mvn + 1] = o[0];
@@ -1188,6 +1269,7 @@ static void hw_mesh(const struct vu1_mesh *m, const struct ctx *cx, uint64_t att
         pend.first = mvn;
         pend.st = st;
         pend.u = u;
+        pend.state_id = state_id;
     }
     memmove(&mvb[mvn], o, (size_t)count * sizeof *o);
     mvn += count;
@@ -1241,6 +1323,7 @@ void gs_hw_frame(void)
     }
     frame_tex_bytes = 0;
     frame_no++;
+    gs_state_gen++;
     sync_no++;
     be->frame_begin(); /* binds the screen */
     cur_rt = 0;

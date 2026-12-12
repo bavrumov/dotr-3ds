@@ -23,6 +23,7 @@ struct vtx {
  * moves only when a write changes the contents, so re-sending the same data keeps it. */
 extern uint32_t gs_page_gen[512];
 extern uint32_t gs_clut_gen;
+extern uint32_t gs_state_gen; /* gs.c: drawing state, GS memory or CLUT changed */
 extern const uint32_t *gs_vram_words; /* 1 M words */
 
 /* Texel (x, y) of the texture tex0 with the current CLUT and TEXA, as 0xAABBGGRR. */
