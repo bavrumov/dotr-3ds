@@ -278,6 +278,27 @@ int dotr_run(int duel, int controller0, int controller1, int deck0, int deck1, i
                              SzModel_IsModelStandby(u[0x46]), SzModel_IsModelReady(u[0x46]),
                              SzModel_GetModelType(u[0x46]), u[0x56], u[0x57], u[0x58]);
             }
+            {
+                const unsigned *e = (const unsigned *)(d + 0x6e8);
+                const unsigned short *t = (const unsigned short *)(d + 0x700);
+                dotr_log("[frame %5d]   effect eNO %u from 0x%x to 0x%x par 0x%x; temp %04x %04x %04x %04x\n", f, e[0],
+                         e[1], e[2], e[3], t[0], t[1], t[2], t[3]);
+            }
+            for (int k = 0; k < 2; k++) { /* the move's two units (duel+0x6c8 mover, +0x6cc target) */
+                const unsigned char *u = *(const unsigned char *const *)(d + 0x6c8 + 4 * k);
+                if (u)
+                    dotr_log("[frame %5d]   duo %s at 0x%x: C %d->%d M %d->%d dir 0x%02x b56 0x%02x b57 0x%02x b58 0x%02x"
+                             " model %d standby %d\n", f, k ? "target" : "mover", (unsigned)(unsigned long)u,
+                             u[0x52], u[0x50], u[0x53], u[0x51], u[0x56], u[0x56], u[0x57], u[0x58], u[0x46],
+                             SzModel_IsModelStandby(u[0x46]));
+            }
+            for (int side = 0; side < 2; side++) /* every unit whose fade has not reached its goal */
+                for (int id = 0; id < 11; id++) {
+                    const unsigned char *u = (const unsigned char *)SzDuel_GetUnit(side, id);
+                    if (u && (u[0x52] != u[0x50] || u[0x53] != u[0x51]))
+                        dotr_log("[frame %5d]   unit %d/%d moving: C %d->%d M %d->%d dir 0x%02x status 0x%02x\n", f,
+                                 side, id, u[0x52], u[0x50], u[0x53], u[0x51], u[0x56], u[0x57]);
+                }
             dotr_log("[frame %5d]   option 3D battle %d, d38 %d, d54 %d\n", f, SzData_GetOption(0, 1), d[0xd38],
                      d[0xd54]);
             int ready = 0, standby = 0, typed = 0;

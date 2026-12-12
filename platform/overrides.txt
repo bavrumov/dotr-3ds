@@ -4,3 +4,4 @@
 RhModel_Draw
 RhGeom_CreateCameraMatrix2
 Main_Draw
+Ta_ManageDestroyEffect
