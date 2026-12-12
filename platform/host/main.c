@@ -323,6 +323,13 @@ static void gs_report(void)
                h->meshes, h->mesh_verts, (double)h->meshes / n, (double)h->mesh_verts / n, h->mesh_other,
                vu1_hle_batches, vu1_hle_unknown, h->mesh_bad, gs_hw_mesh_clipped);
         {
+            extern unsigned long long gs_wr_stat[2][4][2];
+            static const char *why[3] = {"partial/odd transfer", "not deferrable", "deferred page written out"};
+            for (int d = 0; d < 2; d++) for (int w = 0; w < 3; w++)
+                printf("[gs] upload writes %s frames, %s: %llu, %.1f MB\n", d ? "drawn" : "skipped", why[w], gs_wr_stat[d][w][0], gs_wr_stat[d][w][1] * 4 / 1048576.0);
+            extern unsigned long long gs_up_stat[2][2][2];
+            for (int d = 0; d < 2; d++) for (int t = 0; t < 2; t++)
+                printf("[vif] unpacks %s frames, %s: %llu, %.1f MB\n", d ? "drawn" : "skipped", t ? "double-buffered" : "fixed address", gs_up_stat[d][t][0], gs_up_stat[d][t][1] * 4 / 1048576.0);
             extern unsigned long long vu1_hle_skin_verts, vu1_hle_skin_bones, vu1_hle_skin_batches;
             printf("[gpu] skinned (bone-animated) batches %llu, vertices %llu (%.0f a frame), bones per vertex %.2f\n",
                    vu1_hle_skin_batches, vu1_hle_skin_verts, (double)vu1_hle_skin_verts / n,

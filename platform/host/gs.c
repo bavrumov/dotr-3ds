@@ -135,13 +135,22 @@ static inline uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
     return (block * 512 + col) & 0x7fffff;
 }
 
-/* Deferred uploads (trx_defer): a page whose upload has not been written to VRAM yet holds the
- * index + 1 of its record in pend[]. Anything that reads or writes raw VRAM calls PX_NEED (or
- * pend_need) first, which writes the upload out. npend counts pending pages, so the check costs
- * one load while nothing is pending. */
-static uint16_t pend[512];
+/* Deferred uploads (trx_defer): VRAM whose upload has not been written yet, two levels. A page
+ * pending whole from one record has pwhole[] = record index + 1 (one entry, as cheap as before);
+ * a page holding blocks of several records, or only some pending, has per 256-byte block pendb[] =
+ * record + 1 and pendk[] = the block's place in the record ((row << 8) | column). A small upload
+ * that lands on a whole page splits it, then replaces only the blocks it covers: nothing is
+ * written until something reads or partly overwrites a block. Reads call BLOCK_NEED or PX_NEED
+ * (PAGE_NEED for a whole page), writes WBLOCK_NEED, which also ends the page's identity (a page
+ * a page-aligned record covers whole is known to gs_hw.c by that record's checksum, unwritten).
+ * npend counts pending blocks, so the check costs one load while nothing is pending. */
+unsigned long long gs_wr_stat[2][4][2]; /* upload words written: [drawn][direct partial, direct, deferred written out] */
+static uint16_t pendb[16384], pendk[16384], pwhole[512], pcnt[512], owner_r[512], owner_k[512];
+static uint8_t pkx[512], pky[512]; /* a whole page's column and row in its record, in pages */
 static unsigned npend;
-static void pend_need(unsigned page);
+static void pend_need_block(unsigned b, int known_ok);
+static void page_need_all(unsigned pg);
+static void page_split(unsigned pg);
 static inline uint32_t px_word(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y)
 {
     switch (psm) {
@@ -155,18 +164,38 @@ static inline uint32_t px_word(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t 
     default: return addr32(bp, bw, x, y, 0);
     }
 }
-#define PX_NEED(bp, bw, psm, x, y)                                                                 \
+/* A read of block b: a whole pending page is written out whole, a split one block by block. */
+#define BLOCK_NEED(b)                                                                              \
     do {                                                                                           \
         if (npend) {                                                                               \
-            unsigned pg_ = (px_word(bp, bw, psm, x, y) >> 11) & 511;                               \
-            if (pend[pg_])                                                                         \
-                pend_need(pg_);                                                                    \
+            unsigned b_ = (b) & 16383;                                                             \
+            if (pwhole[b_ >> 5])                                                                   \
+                page_need_all(b_ >> 5);                                                            \
+            else if (pendb[b_])                                                                    \
+                pend_need_block(b_, -1);                                                           \
         }                                                                                          \
+    } while (0)
+/* A write into block b: only that block is written out first; the page loses its identity. */
+#define WBLOCK_NEED(b)                                                                             \
+    do {                                                                                           \
+        if (npend) {                                                                               \
+            unsigned b_ = (b) & 16383;                                                             \
+            owner_r[b_ >> 5] = 0;                                                                  \
+            if (pwhole[b_ >> 5])                                                                   \
+                page_split(b_ >> 5);                                                               \
+            if (pendb[b_])                                                                         \
+                pend_need_block(b_, -1);                                                           \
+        }                                                                                          \
+    } while (0)
+#define PX_NEED(bp, bw, psm, x, y)                                                                 \
+    do {                                                                                           \
+        if (npend)                                                                                 \
+            BLOCK_NEED(px_word(bp, bw, psm, x, y) >> 6);                                           \
     } while (0)
 #define PAGE_NEED(pg)                                                                              \
     do {                                                                                           \
-        if (npend && pend[(pg) & 511])                                                             \
-            pend_need((pg) & 511);                                                                 \
+        if (npend && pcnt[(pg) & 511])                                                             \
+            page_need_all((pg) & 511);                                                             \
     } while (0)
 
 /* Raw pixel value of (x, y) in format psm (indices for T8/T4, 0x00ffffff for 24-bit). */
@@ -196,7 +225,8 @@ static uint32_t read_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint
 
 static void write_px(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v)
 {
-    PX_NEED(bp, bw, psm, x, y);
+    if (npend)
+        WBLOCK_NEED(px_word(bp, bw, psm, x, y) >> 6);
     uint32_t *w, i, old;
     switch (psm) {
     case PSMCT32: w = &vram[i = addr32(bp, bw, x, y, 0)]; old = *w; *w = v; break;
@@ -407,7 +437,7 @@ static void trx_ct32(const uint32_t *q, int words)
             do {
                 uint32_t x = (trx.x0 + trx.x) & 2047;
                 uint32_t base = (rowpage + (x >> 6) * 32 + brow[(x >> 3) & 7]) * 64;
-                PAGE_NEED(base >> 11);
+                WBLOCK_NEED(base >> 6);
                 uint32_t *w = &vram[(base + coff) & 0xfffff];
                 uint32_t diff = (w[0] ^ q[0]) | (w[1] ^ q[1]) | (w[4] ^ q[2]) | (w[5] ^ q[3]) |
                                 (w[8] ^ q[4]) | (w[9] ^ q[5]) | (w[12] ^ q[6]) | (w[13] ^ q[7]);
@@ -436,7 +466,7 @@ static void trx_ct32(const uint32_t *q, int words)
         uint32_t block = trx.bp + page * 32 + block32[(y >> 3) & 3][((x & 2047) >> 3) & 7];
         const uint8_t *col = column32[y & 7];
         uint32_t base = block * 64;
-        PAGE_NEED(base >> 11);
+        WBLOCK_NEED(base >> 6);
         uint32_t diff = 0;
         for (int i = 0; i < run; i++) {
             uint32_t *w = &vram[(base + col[(x + (uint32_t)i) & 7]) & 0xfffff];
@@ -470,7 +500,7 @@ static void trx_ct32(const uint32_t *q, int words)
         if (len > total - pi)                                                                      \
             len = total - pi;                                                                      \
         SETUP                                                                                      \
-        PAGE_NEED(page);                                                                           \
+        WBLOCK_NEED(blk);                                                                          \
         uint32_t dirty = 0;                                                                        \
         for (uint32_t j = 0; j < len; j++, pi++) {                                                 \
             uint32_t xx = (x + j) & (SPAN - 1);                                                    \
@@ -492,7 +522,7 @@ static void trx_ct16(const uint32_t *q, int words)
 {
     TRX_RUNS(16, 2,
              uint32_t base = (trx.bp + ((y >> 6) * trx.bw + (x >> 6)) * 32 + block16[(y >> 3) & 7][(x >> 4) & 3]) * 128;
-             const uint8_t *col = column16[y & 7]; uint32_t page = (base & 0x1fffff) >> 12;,
+             const uint8_t *col = column16[y & 7]; uint32_t page = (base & 0x1fffff) >> 12; uint32_t blk = (base & 0x1fffff) >> 7;,
              uint16_t *d = &VRAM16[(base + col[xx]) & 0x1fffff];
              dirty |= *d ^ p; *d = (uint16_t)p;)
 }
@@ -501,7 +531,7 @@ static void trx_t8(const uint32_t *q, int words)
 {
     TRX_RUNS(16, 4,
              uint32_t base = (trx.bp + ((y >> 6) * (trx.bw >> 1) + (x >> 7)) * 32 + block32[(y >> 4) & 3][(x >> 4) & 7]) * 256;
-             const uint8_t *col = column8[y & 15]; uint32_t page = (base & 0x3fffff) >> 13;,
+             const uint8_t *col = column8[y & 15]; uint32_t page = (base & 0x3fffff) >> 13; uint32_t blk = (base & 0x3fffff) >> 8;,
              uint8_t *d = &VRAM8[(base + col[xx]) & 0x3fffff];
              dirty |= *d ^ p; *d = (uint8_t)p;)
 }
@@ -510,7 +540,7 @@ static void trx_t4(const uint32_t *q, int words)
 {
     TRX_RUNS(32, 8,
              uint32_t base = (trx.bp + ((y >> 7) * (trx.bw >> 1) + (x >> 7)) * 32 + block16[(y >> 4) & 7][(x >> 5) & 3]) * 512 + ((y & 8) ? 256 : 0);
-             const uint16_t *col = column4_half[y & 7]; uint32_t page = (base & 0x7fffff) >> 14;,
+             const uint16_t *col = column4_half[y & 7]; uint32_t page = (base & 0x7fffff) >> 14; uint32_t blk = (base & 0x7fffff) >> 9;,
              uint32_t n = (base + col[xx]) & 0x7fffff; uint8_t *d = &VRAM8[n >> 1];
              uint32_t sh = (n & 1) * 4; uint8_t nv = (uint8_t)((*d & ~(15u << sh)) | (p << sh));
              dirty |= *d ^ nv; *d = nv;)
@@ -660,9 +690,11 @@ static void upload_hash(const uint32_t *q, uint32_t n, uint32_t *h1, uint32_t *h
  * the buffer still holds the same data (upload_hash); if it does not, the page keeps what it had
  * and the loss is counted. */
 int gs_upload_defer = 1;
-#define PREC 256
+#define PREC 1024
 static struct prec {
     uint32_t bp, bw, psm, x0, y0, w, h, pw, ph, words, h1, h2, refs;
+    uint32_t bwb, bhb, nbx; /* block size in pixels, blocks a row */
+    uint32_t checked; /* dirty_epoch of the last check that found the source unchanged */
     const uint32_t *src;
     uint32_t epoch; /* dirty_epoch when deferred: source pages unwritten since mean it is unchanged */
 } prec[PREC];
@@ -674,6 +706,17 @@ static int psm_page(uint32_t psm, uint32_t *pw, uint32_t *ph)
     case PSMCT16: *pw = 64; *ph = 64; return 1;
     case PSMT8: *pw = 128; *ph = 64; return 1;
     case PSMT4: *pw = 128; *ph = 128; return 1;
+    default: return 0;
+    }
+}
+
+static int psm_block(uint32_t psm, uint32_t *bw, uint32_t *bh)
+{
+    switch (psm) {
+    case PSMCT32: *bw = 8; *bh = 8; return 1;
+    case PSMCT16: *bw = 16; *bh = 8; return 1;
+    case PSMT8: *bw = 16; *bh = 16; return 1;
+    case PSMT4: *bw = 32; *bh = 16; return 1;
     default: return 0;
     }
 }
@@ -692,12 +735,60 @@ static uint64_t prec_id(const struct prec *r, uint32_t k)
     return z ^ (z >> 31);
 }
 
-static void pend_drop(unsigned p)
+/* Which block of a page sits where, by format kind (CT32, CT16, T8, T4): slot_of[k][row * cols +
+ * col] is the block's number in the page; slot_x/slot_y the inverse. */
+static uint8_t slot_of[4][32], slot_x[4][32], slot_y[4][32];
+static int psm_kind(uint32_t psm) { return psm == PSMCT32 ? 0 : psm == PSMCT16 ? 1 : psm == PSMT8 ? 2 : 3; }
+static void slots_init(void)
 {
-    struct prec *r = &prec[pend[p] - 1];
-    pend[p] = 0;
+    static int done;
+    if (done)
+        return;
+    static const uint32_t ps[4] = {PSMCT32, PSMCT16, PSMT8, PSMT4};
+    for (int t = 0; t < 4; t++) {
+        uint32_t bw, bh, pw, ph;
+        psm_page(ps[t], &pw, &ph);
+        psm_block(ps[t], &bw, &bh);
+        uint32_t cols = pw / bw;
+        for (uint32_t j = 0; j < 32; j++) {
+            unsigned sl = (px_word(0, pw / 64, ps[t], (j % cols) * bw, (j / cols) * bh) >> 6) & 31;
+            slot_of[t][j] = (uint8_t)sl;
+            slot_x[t][sl] = (uint8_t)(j % cols);
+            slot_y[t][sl] = (uint8_t)(j / cols);
+        }
+    }
+    done = 1;
+}
+
+static void pend_drop(unsigned b)
+{
+    struct prec *r = &prec[pendb[b] - 1];
+    pendb[b] = 0;
+    pcnt[b >> 5]--;
     npend--;
     r->refs--;
+}
+
+static void page_drop_whole(unsigned pg)
+{
+    prec[pwhole[pg] - 1].refs -= 32;
+    pwhole[pg] = 0;
+    pcnt[pg] = 0;
+    npend -= 32;
+}
+
+/* A whole pending page becomes 32 pending blocks (still all deferred). */
+static void page_split(unsigned pg)
+{
+    unsigned ri1 = pwhole[pg];
+    const struct prec *r = &prec[ri1 - 1];
+    int t = psm_kind(r->psm);
+    uint32_t bx0 = pkx[pg] * (r->pw / r->bwb), by0 = pky[pg] * (r->ph / r->bhb);
+    for (unsigned sl = 0; sl < 32; sl++) {
+        pendb[pg * 32 + sl] = (uint16_t)ri1;
+        pendk[pg * 32 + sl] = (uint16_t)((by0 + slot_y[t][sl]) << 8 | (bx0 + slot_x[t][sl]));
+    }
+    pwhole[pg] = 0;
 }
 
 void gs_page_need(unsigned p)
@@ -705,46 +796,164 @@ void gs_page_need(unsigned p)
     PAGE_NEED(p);
 }
 
-/* Write out every page still pending on page p's record. */
-static void pend_need(unsigned p)
+/* Is the record's source still what was deferred? Checked once a frame. */
+static int prec_ok(struct prec *r)
 {
-    unsigned ri = pend[p] - 1u;
-    struct prec *r = &prec[ri];
-    int ok;
+    if (r->checked == dirty_epoch)
+        return 1;
     if (gs_upload_unread_ok && src_clean(r->src, r->words, r->epoch)) {
-        ok = 1; /* unwritten since it was deferred: no need to read it to know */
-        gs_upload_unread++;
-    } else {
-        uint32_t h1, h2;
-        upload_hash(r->src, r->words, &h1, &h2);
-        ok = h1 == r->h1 && h2 == r->h2;
+        gs_upload_unread++; /* unwritten since it was deferred: no need to read it to know */
+        r->checked = dirty_epoch;
+        return 1;
     }
-    int bpp = psm_bits(r->psm);
-    typeof(trx) saved = trx;
-    uint32_t k = 0;
-    for (uint32_t py = r->y0 / r->ph; py < (r->y0 + r->h) / r->ph; py++)
-        for (uint32_t px = r->x0 / r->pw; px < (r->x0 + r->w) / r->pw; px++, k++) {
-            unsigned pg = prec_page(r, px, py);
-            if (pend[pg] != ri + 1)
-                continue;
-            pend_drop(pg);
-            if (!ok) {
-                gs_upload_stats.lost++;
-                continue;
-            }
-            gs_upload_stats.written_out++;
-            for (uint32_t row = 0; row < r->ph; row++) {
-                uint32_t y = py * r->ph + row, x = px * r->pw;
-                trx.active = 1;
-                trx.bp = r->bp, trx.bw = r->bw, trx.psm = r->psm;
-                trx.x0 = x, trx.y0 = y, trx.w = r->pw, trx.h = 1, trx.x = trx.y = 0;
-                trx.acc = 0, trx.acc_bits = 0;
-                uint32_t off = ((y - r->y0) * r->w + (x - r->x0)) * (uint32_t)bpp / 32;
-                trx_write_(r->src + off, (int)(r->pw * (uint32_t)bpp / 32));
-            }
-            gs_hw_page_id(pg, prec_id(r, k)); /* the write moved its generation */
+    uint32_t h1, h2;
+    upload_hash(r->src, r->words, &h1, &h2);
+    if (h1 != r->h1 || h2 != r->h2)
+        return 0;
+    r->checked = dirty_epoch;
+    return 1;
+}
+
+/* The source changed: every block still pending on record ri keeps what VRAM had. */
+static void prec_lost(unsigned ri)
+{
+    for (unsigned pg = 0; pg < 512; pg++) {
+        if (pwhole[pg] == ri + 1) {
+            page_drop_whole(pg);
+            gs_upload_stats.lost += 32;
+        } else if (pcnt[pg]) {
+            for (unsigned b = pg * 32; b < pg * 32 + 32; b++)
+                if (pendb[b] == ri + 1) {
+                    pend_drop(b);
+                    gs_upload_stats.lost++;
+                }
         }
-    trx = saved;
+    }
+}
+
+/* Block b of record r, at (x, y), straight from the source: within a block, a pixel's place is the
+ * column table's. Returns nonzero if VRAM changed. */
+static uint32_t block_write(const struct prec *r, unsigned b, uint32_t x, uint32_t y)
+{
+    uint32_t dirty = 0, sx = x - r->x0, sy = y - r->y0;
+    gs_upload_stats.written_out++;
+    switch (r->psm) {
+    case PSMCT32: {
+        uint32_t *d = &vram[b * 64];
+        for (uint32_t row = 0; row < 8; row++) {
+            const uint32_t *sr = r->src + (sy + row) * r->w + sx;
+            const uint8_t *col = column32[row];
+            for (uint32_t c = 0; c < 8; c++) {
+                uint32_t *w = &d[col[c]];
+                dirty |= *w ^ sr[c];
+                *w = sr[c];
+            }
+        }
+        break;
+    }
+    case PSMCT16: {
+        uint16_t *d = &VRAM16[b * 128];
+        for (uint32_t row = 0; row < 8; row++) {
+            const uint16_t *sr = (const uint16_t *)r->src + (sy + row) * r->w + sx;
+            const uint8_t *col = column16[row];
+            for (uint32_t c = 0; c < 16; c++) {
+                uint16_t *w = &d[col[c]];
+                dirty |= (uint32_t)(*w ^ sr[c]);
+                *w = sr[c];
+            }
+        }
+        break;
+    }
+    case PSMT8: {
+        uint8_t *d = &VRAM8[b * 256];
+        for (uint32_t row = 0; row < 16; row++) {
+            const uint8_t *sr = (const uint8_t *)r->src + (sy + row) * r->w + sx;
+            const uint8_t *col = column8[row];
+            for (uint32_t c = 0; c < 16; c++) {
+                uint8_t *w = &d[col[c]];
+                dirty |= (uint32_t)(*w ^ sr[c]);
+                *w = sr[c];
+            }
+        }
+        break;
+    }
+    default: { /* PSMT4: nibbles, the first pixel in the low one */
+        for (uint32_t row = 0; row < 16; row++) {
+            const uint8_t *sr = (const uint8_t *)r->src + ((sy + row) * r->w + sx) / 2;
+            const uint16_t *col = column4_half[row & 7];
+            uint32_t base = b * 512 + ((row & 8) ? 256 : 0);
+            for (uint32_t c = 0; c < 32; c++) {
+                uint32_t p = (sr[c >> 1] >> ((c & 1) * 4)) & 15, n = base + col[c];
+                uint8_t *w = &VRAM8[(n >> 1) & 0x3fffff];
+                uint32_t sh = (n & 1) * 4;
+                uint8_t nv = (uint8_t)((*w & ~(15u << sh)) | (p << sh));
+                dirty |= (uint32_t)(*w ^ nv);
+                *w = nv;
+            }
+        }
+        break;
+    }
+    }
+    gs_wr_stat[!!gs_draw][2][0]++; gs_wr_stat[!!gs_draw][2][1] += 64;
+    return dirty;
+}
+
+/* After writing out part of a page that a record identifies: VRAM moved, the identity did not. */
+static void owner_keep(unsigned pg, unsigned own, unsigned ownk)
+{
+    if (own && owner_r[pg] == own) {
+        const struct prec *r = &prec[own - 1];
+        gs_hw_page_id(pg, prec_id(r, ownk));
+    }
+}
+
+/* Write out block b's deferred upload (only that block). known_ok: prec_ok for its record, or -1. */
+static void pend_need_block(unsigned b, int known_ok)
+{
+    unsigned ri = pendb[b] - 1u, pg = b >> 5;
+    struct prec *r = &prec[ri];
+    if (!(known_ok >= 0 ? known_ok : prec_ok(r))) {
+        prec_lost(ri);
+        return;
+    }
+    unsigned k = pendk[b], own = owner_r[pg], ownk = owner_k[pg];
+    pend_drop(b);
+    if (block_write(r, b, r->x0 + (k & 255) * r->bwb, r->y0 + (k >> 8) * r->bhb))
+        gs_page_gen[pg]++;
+    owner_keep(pg, own, ownk);
+}
+
+/* Write out everything pending in page pg. */
+static void page_need_all(unsigned pg)
+{
+    unsigned own = owner_r[pg], ownk = owner_k[pg];
+    if (pwhole[pg]) {
+        unsigned ri = pwhole[pg] - 1u;
+        struct prec *r = &prec[ri];
+        if (!prec_ok(r)) {
+            prec_lost(ri);
+            return;
+        }
+        int t = psm_kind(r->psm);
+        uint32_t x0 = r->x0 + pkx[pg] * r->pw, y0 = r->y0 + pky[pg] * r->ph, dirty = 0;
+        page_drop_whole(pg);
+        for (unsigned sl = 0; sl < 32; sl++)
+            dirty |= block_write(r, pg * 32 + sl, x0 + slot_x[t][sl] * r->bwb, y0 + slot_y[t][sl] * r->bhb);
+        if (dirty)
+            gs_page_gen[pg]++;
+        owner_keep(pg, own, ownk);
+        return;
+    }
+    unsigned last = 0;
+    int ok = -1;
+    for (unsigned b = pg * 32; b < pg * 32 + 32; b++)
+        if (pendb[b]) {
+            if (pendb[b] != last) {
+                last = pendb[b];
+                ok = prec_ok(&prec[last - 1]);
+            }
+            pend_need_block(b, ok);
+        }
 }
 
 /* Deferred uploads from the render queue (gs_thread.c) keep pointing into it: gs_thread releases
@@ -755,12 +964,21 @@ void gs_flush_pending_range(const void *lo, const void *hi)
 {
     if (!npend)
         return;
-    for (unsigned p = 0; p < 512; p++)
-        if (pend[p]) {
-            const struct prec *r = &prec[pend[p] - 1];
+    for (unsigned pg = 0; pg < 512; pg++) {
+        if (pwhole[pg]) {
+            const struct prec *r = &prec[pwhole[pg] - 1];
             if ((const void *)r->src >= lo && (const void *)r->src < hi)
-                pend_need(p);
+                page_need_all(pg);
+            continue;
         }
+        if (pcnt[pg])
+            for (unsigned b = pg * 32; b < pg * 32 + 32; b++)
+                if (pendb[b]) {
+                    const struct prec *r = &prec[pendb[b] - 1];
+                    if ((const void *)r->src >= lo && (const void *)r->src < hi)
+                        pend_need_block(b, -1);
+                }
+    }
 }
 
 static int in_ram(const uint32_t *q, uint32_t words)
@@ -774,47 +992,110 @@ static int in_ram(const uint32_t *q, uint32_t words)
     return ok && b >= ram && b + (size_t)words * 4 <= ram + (32u << 20);
 }
 
-/* Defer the current transfer if it covers whole pages from main RAM. Returns 1 if deferred. */
+/* Defer the current transfer if it covers whole blocks from main RAM. Returns 1 if deferred. */
 static int trx_defer(const uint32_t *q, uint32_t h1, uint32_t h2)
 {
-    uint32_t pw, ph;
-    if (!gs_upload_defer || trx.acc_bits || !psm_page(trx.psm, &pw, &ph))
+    uint32_t pw, ph, bwb, bhb;
+    if (!gs_upload_defer || trx.acc_bits || !psm_page(trx.psm, &pw, &ph) || !psm_block(trx.psm, &bwb, &bhb))
         return 0;
-    if (trx.bp % 32 || trx.x0 % pw || trx.y0 % ph || !trx.w || !trx.h || trx.w % pw || trx.h % ph ||
-        trx.bw * 64 / pw == 0 || trx.x0 + trx.w > trx.bw * 64 || trx.y0 + trx.h > 2048 || !in_ram(q, trx_need))
+    if (trx.x0 % bwb || trx.y0 % bhb || !trx.w || !trx.h || trx.w % bwb || trx.h % bhb || !trx.bw ||
+        trx.x0 + trx.w > trx.bw * 64 || trx.y0 + trx.h > 2048 || !in_ram(q, trx_need))
         return 0;
-    if ((trx.w / pw) * (trx.h / ph) > 256)
+    uint32_t nbx = trx.w / bwb, nb = nbx * (trx.h / bhb);
+    int whole_pages = trx.bp % 32 == 0 && trx.x0 % pw == 0 && trx.y0 % ph == 0 && trx.w % pw == 0 &&
+                      trx.h % ph == 0 && trx.bw * 64 / pw;
+    if (nb > 8192)
         return 0;
+    /* Smaller than pages (the game's per-frame text and palettes among them): only from memory the
+     * game has not written for two frames, or the source may change before it is written out. */
+    if (!whole_pages && !(gs_upload_unread_ok && dirty_epoch > 2 && src_clean(q, trx_need, dirty_epoch - 2)))
+        return 0;
+    static unsigned hint;
     int ri = -1;
-    for (int i = 0; i < PREC; i++)
-        if (!prec[i].refs) {
-            ri = i;
+    for (unsigned i = 0; i < PREC; i++) {
+        unsigned j = (hint + i) % PREC;
+        if (!prec[j].refs) {
+            ri = (int)j;
+            hint = j + 1;
             break;
         }
+    }
     if (ri < 0)
         return 0;
     struct prec *r = &prec[ri];
     r->bp = trx.bp, r->bw = trx.bw, r->psm = trx.psm, r->x0 = trx.x0, r->y0 = trx.y0, r->w = trx.w, r->h = trx.h;
     r->pw = pw, r->ph = ph, r->words = trx_need, r->h1 = h1, r->h2 = h2, r->src = q, r->refs = 0;
+    r->bwb = bwb, r->bhb = bhb, r->nbx = nbx, r->checked = 0;
     r->epoch = dirty_epoch;
-    uint32_t k = 0;
-    for (uint32_t py = r->y0 / ph; py < (r->y0 + r->h) / ph; py++)
-        for (uint32_t px = r->x0 / pw; px < (r->x0 + r->w) / pw; px++, k++) {
-            unsigned pg = prec_page(r, px, py);
-            if (pend[pg])
-                pend_drop(pg); /* covered whole: the older upload no longer matters */
-            pend[pg] = (uint16_t)(ri + 1);
+    slots_init();
+    if (whole_pages) { /* one entry a page, as before blocks */
+        uint32_t pk = 0;
+        for (uint32_t py = r->y0 / ph; py < (r->y0 + r->h) / ph; py++)
+            for (uint32_t px = r->x0 / pw; px < (r->x0 + r->w) / pw; px++, pk++) {
+                unsigned pg = prec_page(r, px, py);
+                if (pwhole[pg]) {
+                    page_drop_whole(pg); /* covered whole: the older upload no longer matters */
+                } else if (pcnt[pg]) {
+                    for (unsigned b = pg * 32; b < pg * 32 + 32; b++)
+                        if (pendb[b])
+                            pend_drop(b);
+                }
+                pwhole[pg] = (uint16_t)(ri + 1);
+                pkx[pg] = (uint8_t)(px - r->x0 / pw);
+                pky[pg] = (uint8_t)(py - r->y0 / ph);
+                pcnt[pg] = 32;
+                npend += 32;
+                r->refs += 32;
+                gs_page_gen[pg]++;
+                owner_r[pg] = (uint16_t)(ri + 1);
+                owner_k[pg] = (uint16_t)pk;
+                gs_hw_page_id(pg, prec_id(r, pk));
+            }
+        return 1;
+    }
+    for (uint32_t by = 0, y = r->y0; by < r->h / bhb; by++, y += bhb)
+        for (uint32_t bx = 0, x = r->x0; bx < nbx; bx++, x += bwb) {
+            unsigned b = (px_word(r->bp, r->bw, r->psm, x, y) >> 6) & 16383, pg = b >> 5;
+            if (pwhole[pg])
+                page_split(pg);
+            if (pendb[b])
+                pend_drop(b); /* covered whole: the older upload no longer matters */
+            pendb[b] = (uint16_t)(ri + 1);
+            pendk[b] = (uint16_t)(by << 8 | bx);
+            pcnt[pg]++;
             npend++;
             r->refs++;
+            owner_r[pg] = 0;
             gs_page_gen[pg]++;
-            gs_hw_page_id(pg, prec_id(r, k));
         }
     return 1;
+}
+
+/* A transfer written straight away (not deferred): what was pending in blocks it covers whole is
+ * overwritten whole, so it is dropped rather than written out first (blocks it covers in part
+ * are still written out by the write itself). */
+static void drop_covered(void)
+{
+    uint32_t bwb, bhb;
+    if (!npend || trx.acc_bits || !psm_block(trx.psm, &bwb, &bhb) || !trx.bw || !trx.w || !trx.h ||
+        trx.x0 + trx.w > trx.bw * 64 || trx.y0 + trx.h > 2048)
+        return;
+    uint32_t xa = (trx.x0 + bwb - 1) & ~(bwb - 1), xb = (trx.x0 + trx.w) & ~(bwb - 1);
+    uint32_t ya = (trx.y0 + bhb - 1) & ~(bhb - 1), yb = (trx.y0 + trx.h) & ~(bhb - 1);
+    for (uint32_t y = ya; y < yb; y += bhb)
+        for (uint32_t x = xa; x < xb; x += bwb) {
+            unsigned b = (px_word(trx.bp, trx.bw, trx.psm, x, y) >> 6) & 16383, pg = b >> 5;
+            if (pwhole[pg])
+                page_split(pg);
+            if (pendb[b])
+                pend_drop(b);
+        }
 }
 
 static void trx_data(const uint32_t *q, int words)
 {
     if (!gs_upload_skip || !trx.active || trx.x || trx.y || !trx_need || (uint32_t)words < trx_need) {
+        gs_wr_stat[!!gs_draw][0][0]++; gs_wr_stat[!!gs_draw][0][1] += (uint32_t)words;
         trx_write(q, words);
         return;
     }
@@ -854,6 +1135,8 @@ static void trx_data(const uint32_t *q, int words)
         gs_upload_stats.deferred++;
         gs_upload_stats.deferred_words += trx_need;
     } else {
+        gs_wr_stat[!!gs_draw][1][0]++; gs_wr_stat[!!gs_draw][1][1] += (uint32_t)words;
+        drop_covered();
         trx_write(q, words);
     }
     WD(was);
@@ -960,10 +1243,12 @@ int gs_texels(uint64_t tex0, uint32_t x0, uint32_t y0, int w, int h, uint32_t *o
         return 0;
     if (psm != PSMT8 && psm != PSMT4 && psm != PSMCT32)
         return 0;
-    if (npend) /* deferred uploads under the rectangle: written out first (pages are >= 64 x 32 texels) */
-        for (uint32_t y = y0;; y += 16) {
+    uint32_t sbw = 8, sbh = 8;
+    psm_block(psm, &sbw, &sbh);
+    if (npend) /* deferred uploads under the rectangle: written out first, a block at a time */
+        for (uint32_t y = y0;; y += sbh) {
             uint32_t yy = y < y0 + (uint32_t)h ? y : y0 + (uint32_t)h - 1;
-            for (uint32_t x = x0;; x += 32) {
+            for (uint32_t x = x0;; x += sbw) {
                 uint32_t xx = x < x0 + (uint32_t)w ? x : x0 + (uint32_t)w - 1;
                 PX_NEED(tbp, tbw, psm, xx, yy);
                 if (xx == x0 + (uint32_t)w - 1)
@@ -1758,6 +2043,7 @@ static inline uint32_t unpack_elem(const uint8_t *d, uint32_t k, uint32_t vl, in
     }
 }
 
+unsigned long long gs_up_stat[2][2][2];
 unsigned gs_unpack_kinds[64][4]; /* debug: UNPACK counts by format, [fmt][masked|usn<<1] */
 unsigned long long gs_unpack_skipped; /* UNPACKs of batch data left out on undrawn frames */
 static void vif_unpack(const uint32_t *data, uint32_t got)
@@ -1771,6 +2057,7 @@ static void vif_unpack(const uint32_t *data, uint32_t got)
         return;
     }
     gs_unpack_kinds[cmd & 0xf][((cmd >> 4) & 1) | ((imm >> 13) & 2)]++;
+    { extern unsigned long long gs_up_stat[2][2][2]; gs_up_stat[!!gs_draw][!!(imm & 0x8000)][0]++; gs_up_stat[!!gs_draw][!!(imm & 0x8000)][1] += got; }
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256, masked = cmd & 0x10;
     uint32_t addr = imm & 0x3ff, usn = (imm >> 14) & 1;
     if (imm & 0x8000)
@@ -1783,6 +2070,32 @@ static void vif_unpack(const uint32_t *data, uint32_t got)
     if (!masked && vif.mode == 0 && cl >= wl && vl <= 1 && (vn == 2 || vn == 3)) {
         uint32_t avail = got * 32 / (32u >> vl); /* elements in the stream */
         uint32_t cyc = 0, row = addr;
+        if (vl == 0 && vn == 3 && cl == wl) { /* V4-32, contiguous (most of the game's): a copy */
+            uint32_t a = addr & 0x3ffu, left = n;
+            while (left) { /* it may wrap around the end of VU1 memory */
+                uint32_t take = 1024 - a < left ? 1024 - a : left;
+                memcpy(vu1_mem + (a << 4), d, (size_t)take * 16);
+                d += take * 16;
+                left -= take;
+                a = 0;
+            }
+            return;
+        }
+        if (vl == 1 && vn == 2 && !usn && n && 3 * n <= avail) { /* V3-16 signed, w from the next element */
+            const int16_t *h = (const int16_t *)d;
+            for (uint32_t i = 0; i < n; i++, h += 3) {
+                uint32_t *m = (uint32_t *)(vu1_mem + (((row + cyc) & 0x3ffu) << 4));
+                m[0] = (uint32_t)(int32_t)h[0];
+                m[1] = (uint32_t)(int32_t)h[1];
+                m[2] = (uint32_t)(int32_t)h[2];
+                m[3] = i + 1 < n || 3 * n < avail ? (uint32_t)(int32_t)h[3] : 0;
+                if (++cyc == wl) {
+                    cyc = 0;
+                    row += cl;
+                }
+            }
+            return;
+        }
         for (uint32_t i = 0; i < n; i++) {
             uint32_t *m = (uint32_t *)(vu1_mem + (((row + cyc) & 0x3ffu) << 4));
             if (vl == 0) {
