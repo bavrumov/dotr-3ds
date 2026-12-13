@@ -151,6 +151,10 @@ what was tried, what was kept and what each change gained is in the commit log.
 | `host-shim/` | `MAP_32BIT` emulation for the decomp's own host tests on arm64 |
 | `docs/controls.md` | controls |
 
+## License
+
+The code in this repo is under the [MIT License](LICENSE). The decomp it builds on is CC0.
+
 ## Legal
 
 *Yu-Gi-Oh! The Duelists of the Roses* is © Konami and Kazuki Takahashi. This project is not
